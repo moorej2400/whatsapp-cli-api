@@ -17,3 +17,6 @@ media/
 *.pid
 *.sock
 bin/
+push-targets*.json
+config.local.json
+push.env

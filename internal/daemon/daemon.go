@@ -82,7 +82,7 @@ func Run() error {
 	configureDeviceProps()
 
 	d := &Daemon{db: db, container: container, log: logger, startedAt: time.Now(), state: "not_linked"}
-	d.push = push.FromEnv(os.Getenv, d.log) // opt-in: nil unless GROKBOT_WEBHOOK_URL is set
+	d.push = initPush(d.log) // opt-in: nil unless a webhook target is configured
 	defer d.push.Close()
 	if err := d.newClient(ctx); err != nil {
 		return err
@@ -156,12 +156,14 @@ func (d *Daemon) client() *whatsmeow.Client {
 
 func (d *Daemon) setState(s, errMsg string) {
 	d.mu.Lock()
+	prev := d.state
 	d.state = s
 	if errMsg != "" {
 		d.lastErr = errMsg
 	}
 	d.mu.Unlock()
 	_ = d.db.SetMeta("daemon_state", s)
+	d.notifyConnection(prev, s, errMsg)
 }
 
 func (d *Daemon) connectWithRetry() {
@@ -325,6 +327,7 @@ func (d *Daemon) handleEvent(rawEvt any) {
 			d.log.Errorf("panic in event handler: %v", r)
 		}
 	}()
+	d.pushEvent(rawEvt) // optional webhook push of non-message events
 	switch evt := rawEvt.(type) {
 	case *events.Connected:
 		d.setState("connected", "")
@@ -437,6 +440,9 @@ func (d *Daemon) storeMessage(evt *events.Message, live bool) {
 	sender := info.Sender.ToNonAD().String()
 	ts := info.Timestamp.Unix()
 
+	if live {
+		d.notifyMessageChange(info, p) // edits / revokes / reactions (no-op for normal messages)
+	}
 	switch p.Action {
 	case extract.ActionSkip:
 		return
@@ -486,8 +492,8 @@ func (d *Daemon) storeMessage(evt *events.Message, live bool) {
 		d.log.Warnf("store message %s: %v", info.ID, err)
 		return
 	}
-	if live && !info.IsFromMe {
-		d.notifyPush(info, p, chat, sender)
+	if live {
+		d.notifyMessage(info, p)
 	}
 }
 
@@ -671,6 +677,7 @@ func (d *Daemon) startServer() (*server, error) {
 	mux.HandleFunc("/send-file", d.hSendFile)
 	mux.HandleFunc("/mark-read", d.hMarkRead)
 	mux.HandleFunc("/refresh", d.hRefresh)
+	mux.HandleFunc("/push-test", d.hPushTest)
 
 	s := &server{ln: ln, hs: &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}, errCh: make(chan error, 1)}
 	go func() {
@@ -875,6 +882,7 @@ func (d *Daemon) recordSent(chat types.JID, id string, ts time.Time, msg *waE2E.
 		MediaFilename: p.FileName, MediaSize: p.FileSize, HasMedia: p.HasMedia, QuotedID: p.QuotedID,
 		QuotedSender: p.QuotedSender, QuotedText: p.QuotedText, RawProto: raw, IsRead: true,
 	}, extract.Summarize(p.Text, p.MediaType, p.FileName))
+	d.notifyMessageSent(chat, me, id, ts.Unix(), p)
 }
 
 func (d *Daemon) quoteContext(chat, replyTo string) (*waE2E.ContextInfo, error) {

@@ -22,6 +22,10 @@ const (
 	WatchdogLock  = "/home/YOUR_USER/.config/whatsapp/watchdog.lock"
 	StopSentinel  = "/home/YOUR_USER/.config/whatsapp/daemon.stop"
 
+	// PushEnvPath is an optional KEY=VALUE file (mode 0600, never committed) loaded by the daemon on every
+	// start; holds GROKBOT_WEBHOOK_URL / GROKBOT_WEBHOOK_SECRET etc. Override with GROKBOT_ENV_FILE.
+	PushEnvPath = "/home/YOUR_USER/.config/whatsapp/push.env"
+
 	QRDir     = "/workspace/whatsapp"
 	QRPNGPath = "/workspace/whatsapp/link-qr.png"
 

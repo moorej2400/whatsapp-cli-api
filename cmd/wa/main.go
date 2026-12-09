@@ -39,6 +39,7 @@ Via daemon (unix socket ~/.config/whatsapp/daemon.sock):
   wa mark-read <chat>
   wa link [--timeout SEC] [--wait]        start pairing; QR PNG at /workspace/whatsapp/link-qr.png
   wa refresh                              re-pull contacts + groups from server
+  wa push-test                            send a synthetic push.test event to the webhook target(s); prints HTTP status
 
 Daemon control:
   wa daemon start|stop|restart|status|run|logs
@@ -153,6 +154,12 @@ func main() {
 		var r map[string]any
 		must(daemonCall("/refresh", map[string]any{}, &r, 15*time.Second, true))
 		out(o, r, fmt.Sprint(r["result"]))
+	case "push-test":
+		// Sends a synthetic push.test event to every configured webhook target and prints the HTTP status
+		// per target (target names only; URLs and secrets are never shown). Sends no WhatsApp message.
+		var r map[string]any
+		must(daemonCall("/push-test", map[string]any{}, &r, 30*time.Second, true))
+		out(o, r, formatPushTest(r))
 	case "daemon":
 		cmdDaemon(o)
 	case "__resolve": // debug helper: resolve a chat argument without side effects
@@ -754,4 +761,21 @@ func stopAll() {
 		}
 	}
 	_ = os.Remove(config.StopSentinel)
+}
+
+func formatPushTest(r map[string]any) string {
+	res, _ := r["results"].([]any)
+	if len(res) == 0 {
+		return "no webhook targets configured"
+	}
+	var b strings.Builder
+	for _, x := range res {
+		m, _ := x.(map[string]any)
+		fmt.Fprintf(&b, "target=%v http=%v ok=%v", m["target"], m["status"], m["ok"])
+		if e, _ := m["error"].(string); e != "" {
+			fmt.Fprintf(&b, " error=%s", e)
+		}
+		b.WriteString("\n")
+	}
+	return strings.TrimRight(b.String(), "\n")
 }
