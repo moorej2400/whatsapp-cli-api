@@ -88,13 +88,60 @@ The interface is just a CLI, so an agent with shell access can drive it:
 4. **Keep a human in the loop.** Draft the message, show it to the user (with a translation/preview if relevant), and only run `wa send` after explicit approval of the exact text and recipient.
 5. **Verify before retrying a failed send.** A send can time out yet still be delivered. After any error, run `wa read <chat> --limit 5` and check whether your message is already there before retrying — otherwise you may send duplicates.
 6. If sends keep failing with usync/"info query timed out" errors while `wa status` says connected, run `wa daemon restart` (then `wa daemon start` if it stays down) and verify with `wa read` before retrying.
-7. For polling/alerts, schedule `wa chats --unread --json` or `wa read <chat> --json` and compare against the last seen message id.
+7. For alerts, prefer the real-time webhook push below (no polling). Without it, poll `wa chats --unread --json` and compare against the last seen message id.
+
+## Real-time webhook push (optional, opt-in)
+
+Instead of polling `wa read`/`wa chats --unread`, the daemon can **push each new incoming message to a webhook the moment it
+arrives**. It is disabled unless both env vars are set for the daemon process:
+
+| Env var | Meaning |
+|---|---|
+| `GROKBOT_WEBHOOK_URL` | http(s) URL that receives the POST. Unset = push disabled (nothing is sent). |
+| `GROKBOT_WEBHOOK_SECRET` | Shared secret used to HMAC-sign the body. Required; if the URL is set without it, push stays disabled (no unsigned events). |
+
+Neither value is stored in this repo - set them in the daemon's environment (e.g. a gitignored `.env` that you `source` before `wa daemon start`; see `.env.example`).
+
+**Trigger:** a live message event for a real message (text/media; edits, reactions, revokes and history sync are excluded) that was
+stored successfully and was **not sent by your own account**. One POST per message; no timers or polling.
+
+**Request:** `POST <GROKBOT_WEBHOOK_URL>`, body is raw JSON:
+
+```
+Content-Type: application/json
+X-Signature: sha256=<hex(HMAC-SHA256(GROKBOT_WEBHOOK_SECRET, raw request body))>
+X-Event-Type: message.received
+X-Delivery-Id: <message id>      # use for idempotency / dedupe
+```
+
+```json
+{
+  "event": "message.received",
+  "message_id": "3EB0EXAMPLE",
+  "chat_jid": "120363000000000000@g.us",
+  "chat_name": "Example Group",
+  "sender_jid": "1234567890@s.whatsapp.net",
+  "sender_name": "Example Sender",
+  "is_group": true,
+  "timestamp": "2026-01-01T12:00:00Z",
+  "text": "hello",
+  "media_type": "image",
+  "quoted_message_id": "3EB0QUOTED"
+}
+```
+
+`media_type` and `quoted_message_id` are omitted when not applicable. `timestamp` is ISO-8601 UTC.
+**Verify** on the receiver: compute HMAC-SHA256 over the raw bytes with your secret and compare to `X-Signature` in constant time.
+
+**Delivery:** events are queued and sent in order by one worker. Network errors, timeouts and HTTP 5xx/408/429 are retried up to 5 attempts with
+exponential backoff (1s, 2s, 4s, 8s; capped at 30s). Other 4xx are not retried. Failures are logged (never the URL/secret) and
+never crash or block the daemon; if the queue (256 events) is full, new events are dropped with a warning.
 
 ## Security notes
 
 * `wa.db` holds full message history; `session.db` holds your device keys. Keep both private (see `.gitignore`).
 * The control socket is owner-only (0700 dir). Don't expose it over a network.
-* No API keys or webhooks are used; authentication is the linked-device session.
+* WhatsApp auth is the linked-device session. The optional webhook secret is read from the environment only and is never written to disk by this tool.
 
 ## License
 

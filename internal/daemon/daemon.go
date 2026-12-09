@@ -28,6 +28,7 @@ import (
 
 	"whatsapp-tool/internal/config"
 	"whatsapp-tool/internal/extract"
+	"whatsapp-tool/internal/push"
 	"whatsapp-tool/internal/store"
 )
 
@@ -52,6 +53,8 @@ type Daemon struct {
 	histChunks    int
 	histMessages  int
 	lastEventAt   time.Time
+
+	push *push.Pusher // optional real-time webhook push (nil = disabled)
 }
 
 func Run() error {
@@ -79,6 +82,8 @@ func Run() error {
 	configureDeviceProps()
 
 	d := &Daemon{db: db, container: container, log: logger, startedAt: time.Now(), state: "not_linked"}
+	d.push = push.FromEnv(os.Getenv, d.log) // opt-in: nil unless GROKBOT_WEBHOOK_URL is set
+	defer d.push.Close()
 	if err := d.newClient(ctx); err != nil {
 		return err
 	}
@@ -479,6 +484,10 @@ func (d *Daemon) storeMessage(evt *events.Message, live bool) {
 	}
 	if err := d.db.UpsertMessage(params, extract.Summarize(p.Text, p.MediaType, p.FileName)); err != nil {
 		d.log.Warnf("store message %s: %v", info.ID, err)
+		return
+	}
+	if live && !info.IsFromMe {
+		d.notifyPush(info, p, chat, sender)
 	}
 }
 
