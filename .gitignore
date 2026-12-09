@@ -1,0 +1,19 @@
+# secrets / data - never commit
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+session*
+*.log
+*.log.1
+.env
+.env.*
+!.env.example
+media/
+*.png
+*.key
+*.pem
+*.pid
+*.sock
+bin/
