@@ -133,12 +133,16 @@ func TestDefaultEventsIsMessageReceivedOnly(t *testing.T) {
 	defer m.srv.Close()
 	p := New(Config{URL: m.srv.URL, Secret: testSecret}) // Events unset => default
 	for _, ev := range AllEvents {
-		if ev == EventMessageReceived {
+		switch ev {
+		case EventMessageReceived, EventMessageBatch:
+			// message.batch is the delayed form of message.received and shares its enablement
 			if !p.Enabled(ev) {
-				t.Error("message.received must be on by default")
+				t.Errorf("%s must be on by default", ev)
 			}
-		} else if p.Enabled(ev) {
-			t.Errorf("%s must be off by default", ev)
+		default:
+			if p.Enabled(ev) {
+				t.Errorf("%s must be off by default", ev)
+			}
 		}
 	}
 	p.Close()
@@ -170,8 +174,9 @@ func TestEachEventTypeEnabledVsDisabled(t *testing.T) {
 			m2 := newMock(200)
 			defer m2.srv.Close()
 			other := EventMessageReceived
-			if ev == other {
-				other = EventMessageSent
+			if ev == other || ev == EventMessageBatch {
+				// message.batch is delivered whenever message.received is enabled
+				other = EventCallOffer
 			}
 			p2 := New(Config{URL: m2.srv.URL, Secret: testSecret, Events: []string{other}, CoalesceWindow: 20 * time.Millisecond})
 			p2.Enqueue(e)

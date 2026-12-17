@@ -1,8 +1,10 @@
 // Package push delivers real-time WhatsApp events to one or more webhooks as signed JSON POSTs.
 //
 // It is opt-in: with no target configured (GROKBOT_WEBHOOK_URL unset and no targets file),
-// FromEnv returns nil and nothing is ever sent. Delivery is event-driven - one POST per event,
-// triggered by the WhatsApp event itself; there is no polling loop or interval timer.
+// FromEnv returns nil and nothing is ever sent. Instant delivery is event-driven - one POST per
+// event, triggered by the WhatsApp event itself. Optional SQLite-backed batch mode (see Router)
+// accumulates qualifying messages and flushes on an interval; empty batches are never sent.
+// Own-sent messages, reactions, and stickers are suppressed by default (see SuppressNoisy).
 // Failed deliveries are retried with exponential backoff and can never crash or block the daemon.
 //
 // Every request carries GitHub-style HMAC headers over the raw body:
@@ -65,6 +67,10 @@ type Config struct {
 
 	CoalesceWindow      time.Duration // merge receipts per chat/sender/type within this window (default 2s)
 	PresenceMinInterval time.Duration // min gap between identical presence events (default 10s)
+
+	// IncludeStickers allows sticker message.received events through the default noise filter.
+	// Stickers are suppressed by default to avoid noisy webhook alerts.
+	IncludeStickers bool
 
 	MaxAttempts int                 // total tries per event per target (default 5)
 	BaseDelay   time.Duration       // first backoff (default 1s), doubled each retry
@@ -175,10 +181,19 @@ func (p *Pusher) Enabled(event string) bool {
 }
 
 func (p *Pusher) targetWants(t *target, event string) bool {
+	patterns := p.cfg.Events
 	if len(t.Events) > 0 {
-		return matchAny(t.Events, event)
+		patterns = t.Events
 	}
-	return matchAny(p.cfg.Events, event)
+	if matchAny(patterns, event) {
+		return true
+	}
+	// Batched alerts are the delayed form of message.received; deliver them whenever
+	// the target would accept an instant message.received (default event set).
+	if event == EventMessageBatch {
+		return matchAny(patterns, EventMessageReceived)
+	}
+	return false
 }
 
 // passes applies the chat/sender allow and deny lists. Events with no chat or sender
@@ -206,6 +221,7 @@ func (p *Pusher) passes(e Event) bool {
 
 // Enqueue filters e and schedules delivery. It is nil-safe, never blocks and never panics.
 // Receipts are coalesced and presence is rate-limited so "*" does not flood the webhook.
+// Own-sent messages, reactions, and stickers are suppressed by default (see SuppressNoisy).
 func (p *Pusher) Enqueue(e Event) {
 	if p == nil {
 		return
@@ -227,6 +243,8 @@ func (p *Pusher) Enqueue(e Event) {
 }
 
 // dispatch assigns an id, dedupes stable ids, and queues e to each wanting target.
+// Per-target noise filtering drops own-sent messages, reactions, and stickers unless
+// that target (or the global Events list) explicitly lists the exact event type.
 func (p *Pusher) dispatch(e Event) {
 	defer func() { _ = recover() }()
 	p.mu.Lock()
@@ -251,6 +269,13 @@ func (p *Pusher) dispatch(e Event) {
 	p.mu.Unlock()
 	for _, t := range p.targets {
 		if !p.targetWants(t, e.Event) {
+			continue
+		}
+		patterns := p.cfg.Events
+		if len(t.Events) > 0 {
+			patterns = t.Events
+		}
+		if SuppressNoisy(e, patterns, p.cfg.IncludeStickers) {
 			continue
 		}
 		select {

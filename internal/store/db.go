@@ -263,8 +263,10 @@ CREATE TABLE IF NOT EXISTS meta (
 	value TEXT NOT NULL
 );
 `
-	_, err := db.sql.Exec(schema)
-	return err
+	if _, err := db.sql.Exec(schema); err != nil {
+		return err
+	}
+	return db.migrateWebhook()
 }
 
 // CleanJID strips device suffixes like ":12" from user@server JIDs.

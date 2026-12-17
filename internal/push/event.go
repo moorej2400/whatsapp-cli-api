@@ -15,6 +15,7 @@ const (
 	EventMessageEdited     = "message.edited"
 	EventMessageRevoked    = "message.revoked" // deleted for everyone
 	EventMessageReaction   = "message.reaction"
+	EventMessageBatch      = "message.batch" // batched delivery of qualifying message.received events
 	EventReceiptDelivery   = "receipt.delivered"
 	EventReceiptRead       = "receipt.read"
 	EventReceiptPlayed     = "receipt.played"
@@ -35,6 +36,7 @@ const (
 // AllEvents lists every event type the daemon can emit.
 var AllEvents = []string{
 	EventMessageReceived, EventMessageSent, EventMessageEdited, EventMessageRevoked, EventMessageReaction,
+	EventMessageBatch,
 	EventReceiptDelivery, EventReceiptRead, EventReceiptPlayed,
 	EventPresenceTyping, EventPresenceUpdate,
 	EventGroupSubject, EventGroupParticipants, EventGroupUpdated, EventGroupJoined,

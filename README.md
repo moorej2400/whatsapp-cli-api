@@ -40,6 +40,7 @@ wa link [--timeout SEC] [--wait]                      # start pairing, writes QR
 wa refresh                                            # re-pull contacts + groups
 wa daemon start|stop|restart|status|logs|run
 wa push-test                                          # send a synthetic push.test event to the webhook target(s), prints HTTP status
+wa webhook status|set|priority|ignore|clear|list      # SQLite webhook routing (instant/batched, priority, ignore)
 ```
 
 `<chat>` can be a name (fuzzy match), a phone number in any format (e.g. `+1 555 123 4567`), or a JID such as
@@ -89,16 +90,50 @@ The interface is just a CLI, so an agent with shell access can drive it:
 4. **Keep a human in the loop.** Draft the message, show it to the user (with a translation/preview if relevant), and only run `wa send` after explicit approval of the exact text and recipient.
 5. **Verify before retrying a failed send.** A send can time out yet still be delivered. After any error, run `wa read <chat> --limit 5` and check whether your message is already there before retrying — otherwise you may send duplicates.
 6. If sends keep failing with usync/"info query timed out" errors while `wa status` says connected, run `wa daemon restart` (then `wa daemon start` if it stays down) and verify with `wa read` before retrying.
-7. For alerts, prefer the real-time webhook push below (no polling; `GROKBOT_PUSH_EVENTS=*` for everything). Without it, poll `wa chats --unread --json` and compare against the last seen message id.
+7. For alerts, prefer the real-time webhook push below (no polling). Default delivery is instant incoming messages only; own-sent messages, reactions, and stickers are suppressed so bots do not loop on their own traffic. Without webhooks, poll `wa chats --unread --json` and compare against the last seen message id.
 
 ## Real-time webhook push (optional, opt-in)
 
 Instead of polling `wa read` / `wa chats --unread`, the daemon can **push WhatsApp events to a webhook the moment they happen**
 (for incoming messages by default; any event type if you ask). Nothing is sent unless a webhook target is configured.
 
-### Configuration
+### Noise filter (default)
 
-All settings are environment variables read by the daemon. Put them in a **gitignored, mode-600 env file** — the daemon loads
+To prevent loopback and noisy alerts, these are **suppressed by default** even when `GROKBOT_PUSH_EVENTS` is `*` or `message.*`:
+
+* **Own sent messages** (`message.sent` / `from_me`)
+* **Reactions** (`message.reaction`)
+* **Stickers** (`message.received` with `media_type=sticker`)
+
+Opt back in by listing the **exact** event name in `GROKBOT_PUSH_EVENTS` (e.g. `message.received,message.sent`). Stickers stay filtered unless you also want media alerts and handle them in the receiver; there is no separate sticker event type.
+
+### SQLite webhook routing
+
+Delivery mode and per-chat overrides live in `wa.db` (not the env file), so a bot or human can change them on demand without restarting secrets:
+
+```
+wa webhook status                         # global mode + rules (--json OK)
+wa webhook set --mode instant             # default out of the box
+wa webhook set --mode batched --interval 30m
+wa webhook priority <chat>                # always instant for this chat
+wa webhook priority <chat> --ttl 15m      # temporary priority (auto-expires)
+wa webhook ignore <chat>                  # never alert for this chat
+wa webhook clear <chat>                   # remove per-chat rule
+wa webhook list
+```
+
+| Setting | Default | Meaning |
+|---|---|---|
+| Global mode | **instant** | Every non-ignored chat delivers qualifying incoming messages immediately. |
+| Batch interval | `30m` (used when mode=`batched`) | Qualifying messages for non-priority chats accumulate and flush as one `message.batch` payload. Empty batches are never sent. |
+| Priority chats | none | Always instant, even when the global mode is batched. Temporary priority takes a `--ttl` / duration (`15m`, `1h`, …) and reverts automatically when it expires. |
+| Ignored chats | none | Never trigger webhook alerts (instant or batched). |
+
+Only **qualifying** `message.received` events participate in routing (not own-sent, reactions, or stickers). Other enabled event types still deliver instantly when opted in via env.
+
+### Configuration (webhook targets)
+
+Webhook **URLs and secrets** are environment variables read by the daemon. Put them in a **gitignored, mode-600 env file** — the daemon loads
 `~/.config/whatsapp/push.env` (path: `PushEnvPath` in `internal/config/config.go`, override with `GROKBOT_ENV_FILE`) on **every start**,
 so watchdog and ensure-daemon restarts pick it up. Variables already set in the process environment win over the file.
 Values are never logged.
@@ -108,8 +143,8 @@ Values are never logged.
 | `GROKBOT_WEBHOOK_URL` | http(s) URL of the receiver. Unset (and no targets file) = push disabled, nothing is sent. |
 | `GROKBOT_WEBHOOK_SECRET` | Signing secret for that URL. **Required**; a URL without a secret is skipped (no unsigned events). |
 | `GROKBOT_PUSH_TARGETS_FILE` | Optional JSON file for more targets, each with its own secret (keep it gitignored): `{"targets":[{"name":"a","url":"https://…","secret":"…","events":["message.*"]}]}`. `events` per target is optional and overrides `GROKBOT_PUSH_EVENTS`. |
-| `GROKBOT_PUSH_EVENTS` | Comma list of event types, `*` for all, or prefixes like `message.*` / `receipt.*`. **Default: `message.received`.** |
-| `GROKBOT_PUSH_CHATS` / `GROKBOT_PUSH_EXCLUDE_CHATS` | Allow / deny list of chats (full JID or just the phone digits, e.g. `6281234567890`). Deny wins. Empty allow = all chats. |
+| `GROKBOT_PUSH_EVENTS` | Comma list of event types, `*` for all, or prefixes like `message.*` / `receipt.*`. **Default: `message.received`.** Wildcards do not re-enable noisy types; list exact names to opt in. |
+| `GROKBOT_PUSH_CHATS` / `GROKBOT_PUSH_EXCLUDE_CHATS` | Allow / deny list of chats (full JID or just the phone digits, e.g. `15551230001`). Deny wins. Empty allow = all chats. |
 | `GROKBOT_PUSH_SENDERS` / `GROKBOT_PUSH_EXCLUDE_SENDERS` | Same, for the sender. |
 | `GROKBOT_PUSH_COALESCE_SECONDS` | Receipts for the same chat+sender+type within this window are merged into one event (default 2). |
 | `GROKBOT_PUSH_PRESENCE_MIN_SECONDS` | Minimum gap between identical presence events (default 10). |
@@ -122,11 +157,12 @@ One envelope for everything: `event` names the type; type-specific fields sit at
 
 | `event` | When | Type-specific fields |
 |---|---|---|
-| `message.received` *(default)* | incoming message | `message_id`, `text`, `from_me`=false, `media_type`?, `quoted_message_id`? |
-| `message.sent` | message sent by your account (phone, other device, or the `wa` CLI) | same as above, `from_me`=true |
+| `message.received` *(default)* | incoming message (stickers suppressed by default) | `message_id`, `text`, `from_me`=false, `media_type`?, `quoted_message_id`? |
+| `message.batch` | flushed batch of qualifying `message.received` (when mode=`batched`) | `count`, `messages`[] (each a full message envelope) |
+| `message.sent` | message sent by your account (phone, other device, or the `wa` CLI); **noisy — exact opt-in** | same as above, `from_me`=true |
 | `message.edited` | a message was edited | `message_id` (target), `text` (new), `from_me` |
 | `message.revoked` | deleted for everyone | `message_id` (target), `from_me` |
-| `message.reaction` | reaction added/removed | `message_id` (target), `emoji` (empty = removed), `from_me` |
+| `message.reaction` | reaction added/removed; **noisy — exact opt-in** | `message_id` (target), `emoji` (empty = removed), `from_me` |
 | `receipt.delivered` / `receipt.read` / `receipt.played` | delivery / read / view-once played | `message_ids`[], `count`, `from_me` (coalesced) |
 | `presence.typing` | composing / paused in a chat | `state`, `media` (rate-limited) |
 | `presence.update` | online / offline | `online`, `last_seen`? (rate-limited) |
@@ -185,19 +221,20 @@ Verify on the receiver: compute HMAC-SHA256 over the **raw bytes** with the shar
    ```
    GROKBOT_WEBHOOK_URL=<webhook url from the routine>
    GROKBOT_WEBHOOK_SECRET=<signing secret from the routine>
-   GROKBOT_PUSH_EVENTS=message.received      # or * for everything
+   GROKBOT_PUSH_EVENTS=message.received      # default; * still suppresses own-sent/reactions/stickers
    ```
 3. Restart the daemon (`wa daemon stop && wa daemon start`); the log says `webhook push enabled`.
 4. Run `wa push-test`: it sends a synthetic `push.test` event to each target and prints the HTTP status per target (target names only, never URLs or secrets). It sends no WhatsApp message.
-5. In the routine, branch on `event`, `chat_jid`, `sender_jid` or `text` from the payload.
+5. Optionally tune routing in SQLite: `wa webhook set --mode batched --interval 1h`, `wa webhook priority "Example Contact" --ttl 20m`, `wa webhook ignore "Example Group"`.
+6. In the routine, branch on `event`, `chat_jid`, `sender_jid` or `text` from the payload (and `messages` for `message.batch`).
 
 ### Delivery behaviour
 
-Events are filtered, then queued per target and sent in order by one worker each, so a slow target never blocks another.
+Events are noise-filtered and chat-routed, then queued per target and sent in order by one worker each, so a slow target never blocks another.
 Network errors, timeouts and HTTP 5xx/408/429 are retried up to 5 attempts with exponential backoff (1s, 2s, 4s, 8s; cap 30s);
 other 4xx are not retried. Failures are logged (never the URL or secret) and never crash or block the daemon; if a queue (256) is full,
 new events for that target are dropped with a warning. With `*` enabled, receipts are coalesced and presence is rate-limited so the
-webhook is not flooded. It is event-driven only: no polling loop, so an hourly polling job is no longer needed.
+webhook is not flooded. Instant delivery is event-driven (no polling). Optional batch mode uses a single interval timer and never POSTs an empty batch.
 
 ## Security notes
 

@@ -15,7 +15,7 @@ import (
 )
 
 // All webhook-push glue lives here. Every function is a no-op when push is disabled
-// (d.push == nil) and none can block, return an error, or crash the daemon.
+// (no webhook target configured) and none can block, return an error, or crash the daemon.
 
 func (d *Daemon) chatRef(j types.JID) (jid, name string) {
 	jid = d.db.CanonicalJID(j.ToNonAD().String())
@@ -99,7 +99,7 @@ func (d *Daemon) notifyConnection(prev, state, errMsg string) {
 }
 
 func (d *Daemon) hPushTest(w http.ResponseWriter, r *http.Request) {
-	if d.push == nil {
+	if d.push == nil || d.push.Pusher() == nil {
 		writeErr(w, http.StatusConflict, fmt.Errorf("webhook push is disabled (no target configured)"))
 		return
 	}
@@ -108,7 +108,7 @@ func (d *Daemon) hPushTest(w http.ResponseWriter, r *http.Request) {
 
 // pushEvent maps non-message WhatsApp events to push events.
 func (d *Daemon) pushEvent(raw any) {
-	if d.push == nil {
+	if d.push == nil || d.push.Pusher() == nil {
 		return
 	}
 	defer func() { _ = recover() }()

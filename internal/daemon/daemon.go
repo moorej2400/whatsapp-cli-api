@@ -54,7 +54,7 @@ type Daemon struct {
 	histMessages  int
 	lastEventAt   time.Time
 
-	push *push.Pusher // optional real-time webhook push (nil = disabled)
+	push *push.Router // optional real-time webhook push (routes via SQLite; underlying pusher may be nil)
 }
 
 func Run() error {
@@ -82,7 +82,7 @@ func Run() error {
 	configureDeviceProps()
 
 	d := &Daemon{db: db, container: container, log: logger, startedAt: time.Now(), state: "not_linked"}
-	d.push = initPush(d.log) // opt-in: nil unless a webhook target is configured
+	d.push = push.NewRouter(initPush(d.log), store.WebhookRouteStore{DB: db}, d.log)
 	defer d.push.Close()
 	if err := d.newClient(ctx); err != nil {
 		return err
