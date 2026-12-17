@@ -21,10 +21,12 @@ const (
 )
 
 // Router applies SQLite webhook routing (ignore / priority / instant / batch) on top of a Pusher.
-// Non-qualifying events (and events that are not message.received) pass straight through to Enqueue
-// after the Pusher's own noise filters. Qualifying message.received events are routed per chat.
+// Ignored chats suppress ALL events that carry a matching ChatJID. Qualifying message.received
+// events are further routed (instant / batch / priority). Other events pass through to Enqueue
+// after the ignore check.
 //
 // Default global mode is instant (no batching). Empty batches are never flushed.
+// Close waits for any in-flight timer flush before closing the underlying Pusher.
 type Router struct {
 	push  *Pusher
 	store RouteStore
@@ -34,7 +36,8 @@ type Router struct {
 	closed  bool
 	pending []Event // qualifying messages waiting for the next batch flush
 	timer   *time.Timer
-	now     func() time.Time // test hook
+	flushWG sync.WaitGroup // tracks in-flight flush() Enqueue calls
+	now     func() time.Time
 	afterFn func(time.Duration, func()) *time.Timer
 }
 
@@ -79,23 +82,33 @@ func (r *Router) Enqueue(e Event) {
 	}
 	defer func() { _ = recover() }()
 
-	// Only qualifying incoming messages participate in SQLite routing / batching.
+	decision := DecisionInstant
+	if r.store != nil && e.ChatJID != "" {
+		_, _ = r.store.CleanupExpiredRules()
+		d, err := r.store.WebhookDeliveryForChat(e.ChatJID)
+		if err != nil {
+			r.log.Warnf("webhook route: decision for chat failed: %v; delivering instantly", err)
+		} else {
+			decision = d
+		}
+		// Ignored chats suppress every chat-scoped event (edits, receipts, presence, …).
+		if decision == DecisionDrop {
+			return
+		}
+	}
+
 	if !QualifyingIncoming(e) || r.store == nil {
 		r.push.Enqueue(e)
 		return
 	}
 
-	_, _ = r.store.CleanupExpiredRules()
-	decision, err := r.store.WebhookDeliveryForChat(e.ChatJID)
-	if err != nil {
-		r.log.Warnf("webhook route: decision for chat failed: %v; delivering instantly", err)
-		r.push.Enqueue(e)
-		return
-	}
 	switch decision {
-	case DecisionDrop:
-		return
 	case DecisionBatch:
+		// Apply the same chat/sender/event filters as instant delivery before buffering,
+		// because the eventual message.batch envelope has no ChatJID/SenderJID of its own.
+		if !r.push.shouldAccept(e) {
+			return
+		}
 		r.accumulate(e)
 	default: // instant (and unknown → safe default)
 		r.push.Enqueue(e)
@@ -118,6 +131,7 @@ func (r *Router) accumulate(e Event) {
 	}
 }
 
+// flush drains the pending batch and delivers it. Safe to call from the interval timer or Close.
 func (r *Router) flush() {
 	r.mu.Lock()
 	if r.timer != nil {
@@ -126,11 +140,15 @@ func (r *Router) flush() {
 	}
 	batch := r.pending
 	r.pending = nil
-	r.mu.Unlock()
-
 	if len(batch) == 0 {
+		r.mu.Unlock()
 		return // never fire empty batches
 	}
+	// Register in-flight work before unlocking so Close can Wait for Enqueue to finish.
+	r.flushWG.Add(1)
+	r.mu.Unlock()
+	defer r.flushWG.Done()
+
 	if r.push != nil {
 		r.push.Enqueue(NewBatchEvent(batch, r.now().Unix()))
 	}
@@ -144,15 +162,34 @@ func (r *Router) FlushNow() {
 	r.flush()
 }
 
-// Close flushes any pending batch and closes the underlying pusher.
+// Close drains any pending batch, waits for in-flight timer flushes, then closes the pusher.
 func (r *Router) Close() {
 	if r == nil {
 		return
 	}
 	r.mu.Lock()
 	r.closed = true
+	if r.timer != nil {
+		r.timer.Stop()
+		r.timer = nil
+	}
+	batch := r.pending
+	r.pending = nil
+	if len(batch) > 0 {
+		r.flushWG.Add(1)
+	}
 	r.mu.Unlock()
-	r.flush() // deliver any pending messages before shutting down
+
+	if len(batch) > 0 {
+		if r.push != nil {
+			r.push.Enqueue(NewBatchEvent(batch, r.now().Unix()))
+		}
+		r.flushWG.Done()
+	}
+
+	// Wait for any timer-driven flush that already took ownership of a batch.
+	r.flushWG.Wait()
+
 	if r.push != nil {
 		r.push.Close()
 	}
@@ -168,6 +205,8 @@ func (r *Router) SendTest() []TestResult {
 
 // NewBatchEvent builds a message.batch envelope containing the given events.
 // messages is a JSON-friendly []map of each event's marshaled fields.
+// ChatJID/SenderJID are intentionally empty: per-message filtering must happen
+// before accumulate (see Router.Enqueue); the envelope itself bypasses chat/sender lists.
 func NewBatchEvent(events []Event, unixSec int64) Event {
 	msgs := make([]map[string]any, 0, len(events))
 	for _, e := range events {

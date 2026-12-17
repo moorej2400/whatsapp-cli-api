@@ -20,8 +20,9 @@ const (
 	EnvExcludeChats   = "GROKBOT_PUSH_EXCLUDE_CHATS"        // deny-list of chats
 	EnvSenders        = "GROKBOT_PUSH_SENDERS"              // allow-list of senders
 	EnvExcludeSenders = "GROKBOT_PUSH_EXCLUDE_SENDERS"      // deny-list of senders
-	EnvCoalesce       = "GROKBOT_PUSH_COALESCE_SECONDS"     // receipt merge window (default 2)
-	EnvPresenceMin    = "GROKBOT_PUSH_PRESENCE_MIN_SECONDS" // presence rate limit (default 10)
+	EnvCoalesce         = "GROKBOT_PUSH_COALESCE_SECONDS"      // receipt merge window (default 2)
+	EnvPresenceMin      = "GROKBOT_PUSH_PRESENCE_MIN_SECONDS"  // presence rate limit (default 10)
+	EnvIncludeStickers  = "GROKBOT_PUSH_INCLUDE_STICKERS"      // "1"/"true"/"yes"/"on" to allow sticker alerts (default off)
 )
 
 func splitList(s string) []string {
@@ -47,6 +48,16 @@ func validURL(raw string) bool {
 	return (strings.HasPrefix(l, "https://") || strings.HasPrefix(l, "http://")) && len(raw) > 8
 }
 
+// envTruthy parses common truthy env values (1/true/yes/on); everything else is false.
+func envTruthy(s string) bool {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
+	}
+}
+
 // targetsFile is the JSON schema of GROKBOT_PUSH_TARGETS_FILE:
 //
 //	{"targets":[{"name":"a","url":"https://...","secret":"...","events":["message.*"]}]}
@@ -68,6 +79,7 @@ func ConfigFromEnv(getenv func(string) string, log Logger) Config {
 		ExcludeSenders:      splitList(getenv(EnvExcludeSenders)),
 		CoalesceWindow:      seconds(getenv(EnvCoalesce)),
 		PresenceMinInterval: seconds(getenv(EnvPresenceMin)),
+		IncludeStickers:     envTruthy(getenv(EnvIncludeStickers)),
 		Log:                 log,
 	}
 	if raw := strings.TrimSpace(getenv(EnvURL)); raw != "" {

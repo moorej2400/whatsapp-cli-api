@@ -219,6 +219,22 @@ func (p *Pusher) passes(e Event) bool {
 	return true
 }
 
+// shouldAccept reports whether e would pass event enablement, chat/sender filters,
+// and the default noise rules for the global Events list. Used by Router before
+// accumulating into a batch (message.batch has no ChatJID/SenderJID of its own).
+func (p *Pusher) shouldAccept(e Event) bool {
+	if p == nil {
+		return false
+	}
+	if !p.Enabled(e.Event) || !p.passes(e) {
+		return false
+	}
+	if SuppressNoisy(e, p.cfg.Events, p.cfg.IncludeStickers) {
+		return false
+	}
+	return true
+}
+
 // Enqueue filters e and schedules delivery. It is nil-safe, never blocks and never panics.
 // Receipts are coalesced and presence is rate-limited so "*" does not flood the webhook.
 // Own-sent messages, reactions, and stickers are suppressed by default (see SuppressNoisy).

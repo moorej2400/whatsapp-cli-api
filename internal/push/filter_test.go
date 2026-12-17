@@ -75,6 +75,47 @@ func TestExplicitSentAndReactionStillDeliver(t *testing.T) {
 	}
 }
 
+func TestIncludeStickersEnvAndDelivery(t *testing.T) {
+	cfg := ConfigFromEnv(func(k string) string {
+		switch k {
+		case EnvURL:
+			return "https://example.com/hook"
+		case EnvSecret:
+			return "s"
+		case EnvIncludeStickers:
+			return "true"
+		default:
+			return ""
+		}
+	}, nil)
+	if !cfg.IncludeStickers {
+		t.Fatal("GROKBOT_PUSH_INCLUDE_STICKERS=true must set IncludeStickers")
+	}
+	cfgOff := ConfigFromEnv(func(k string) string {
+		if k == EnvURL {
+			return "https://example.com/hook"
+		}
+		if k == EnvSecret {
+			return "s"
+		}
+		return ""
+	}, nil)
+	if cfgOff.IncludeStickers {
+		t.Fatal("IncludeStickers must default to false")
+	}
+
+	m := newMock(200)
+	defer m.srv.Close()
+	p := New(Config{URL: m.srv.URL, Secret: testSecret, IncludeStickers: true})
+	sticker := NewMessage(EventMessageReceived, "ST", "15551230001@s.whatsapp.net", "A",
+		"15551230001@s.whatsapp.net", "A", false, false, 0, "", "sticker", "")
+	p.Enqueue(sticker)
+	p.Close()
+	if m.count() != 1 || m.events()[0]["media_type"] != "sticker" {
+		t.Fatalf("IncludeStickers must deliver sticker alerts: %v", m.events())
+	}
+}
+
 func TestParseDuration(t *testing.T) {
 	for _, c := range []struct {
 		in   string

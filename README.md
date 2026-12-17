@@ -105,7 +105,7 @@ To prevent loopback and noisy alerts, these are **suppressed by default** even w
 * **Reactions** (`message.reaction`)
 * **Stickers** (`message.received` with `media_type=sticker`)
 
-Opt back in by listing the **exact** event name in `GROKBOT_PUSH_EVENTS` (e.g. `message.received,message.sent`). Stickers stay filtered unless you also want media alerts and handle them in the receiver; there is no separate sticker event type.
+Opt back in by listing the **exact** event name in `GROKBOT_PUSH_EVENTS` (e.g. `message.received,message.sent`). Stickers stay filtered unless `GROKBOT_PUSH_INCLUDE_STICKERS=true` (there is no separate sticker event type).
 
 ### SQLite webhook routing
 
@@ -127,9 +127,9 @@ wa webhook list
 | Global mode | **instant** | Every non-ignored chat delivers qualifying incoming messages immediately. |
 | Batch interval | `30m` (used when mode=`batched`) | Qualifying messages for non-priority chats accumulate and flush as one `message.batch` payload. Empty batches are never sent. |
 | Priority chats | none | Always instant, even when the global mode is batched. Temporary priority takes a `--ttl` / duration (`15m`, `1h`, …) and reverts automatically when it expires. |
-| Ignored chats | none | Never trigger webhook alerts (instant or batched). |
+| Ignored chats | none | Never trigger webhook alerts for **any** chat-scoped event (messages, edits, receipts, presence, …), instant or batched. |
 
-Only **qualifying** `message.received` events participate in routing (not own-sent, reactions, or stickers). Other enabled event types still deliver instantly when opted in via env.
+Only **qualifying** `message.received` events participate in instant/batch/priority routing (not own-sent, reactions, or stickers). Other enabled event types still deliver instantly when opted in via env, except they are still dropped for ignored chats.
 
 ### Configuration (webhook targets)
 
@@ -148,6 +148,7 @@ Values are never logged.
 | `GROKBOT_PUSH_SENDERS` / `GROKBOT_PUSH_EXCLUDE_SENDERS` | Same, for the sender. |
 | `GROKBOT_PUSH_COALESCE_SECONDS` | Receipts for the same chat+sender+type within this window are merged into one event (default 2). |
 | `GROKBOT_PUSH_PRESENCE_MIN_SECONDS` | Minimum gap between identical presence events (default 10). |
+| `GROKBOT_PUSH_INCLUDE_STICKERS` | `1` / `true` / `yes` / `on` to allow sticker `message.received` alerts. **Default: off.** |
 
 Events with no chat/sender (e.g. `connection.state`) are not subject to the chat/sender lists.
 

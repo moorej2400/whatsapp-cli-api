@@ -127,6 +127,60 @@ func TestWebhookPriorityIgnoreAndClear(t *testing.T) {
 	}
 }
 
+func TestRecordLIDMappingMigratesWebhookRules(t *testing.T) {
+	db, err := Open(filepath.Join(t.TempDir(), "lid.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	lid := "987654321000@lid"
+	pn := "15551230001@s.whatsapp.net"
+	otherPN := "15551230002@s.whatsapp.net"
+
+	// Rule stored under LID before mapping is known.
+	if _, err := db.SetWebhookIgnore(lid); err != nil {
+		t.Fatal(err)
+	}
+	// Confirm lookup by PN misses until migration (CanonicalJID can't map yet).
+	if d, _ := db.WebhookDeliveryForChat(pn); d != WebhookInstant {
+		t.Fatalf("before mapping PN should use default, got %s", d)
+	}
+
+	if err := db.RecordLIDMapping(lid, pn); err != nil {
+		t.Fatal(err)
+	}
+	if d, _ := db.WebhookDeliveryForChat(pn); d != WebhookDrop {
+		t.Fatalf("after LID merge ignore rule must apply to PN, got %s", d)
+	}
+	rule, err := db.GetWebhookChatRule(pn)
+	if err != nil || rule == nil || rule.Rule != WebhookRuleIgnore {
+		t.Fatalf("PN rule: %+v %v", rule, err)
+	}
+	// LID row must be gone.
+	var n int
+	_ = db.sql.QueryRow(`SELECT COUNT(*) FROM webhook_chat_rules WHERE chat_jid = ?`, lid).Scan(&n)
+	if n != 0 {
+		t.Fatalf("lid webhook rule still present: %d", n)
+	}
+
+	// Existing PN rule must not be overwritten by a later lid merge.
+	if _, err := db.SetWebhookPriority(otherPN, 0); err != nil {
+		t.Fatal(err)
+	}
+	otherLID := "111222333000@lid"
+	if _, err := db.SetWebhookIgnore(otherLID); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.RecordLIDMapping(otherLID, otherPN); err != nil {
+		t.Fatal(err)
+	}
+	rule, err = db.GetWebhookChatRule(otherPN)
+	if err != nil || rule == nil || rule.Rule != WebhookRulePriority {
+		t.Fatalf("existing PN priority must win over lid ignore: %+v %v", rule, err)
+	}
+}
+
 func TestWebhookSchemaMigratesOnOpen(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "mig.db")
 	db, err := Open(path)
