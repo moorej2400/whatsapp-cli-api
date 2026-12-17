@@ -79,7 +79,7 @@ func newDaemon(t *testing.T, p *push.Pusher) *Daemon {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { db.Close() })
-	return &Daemon{db: db, log: waLog.Noop, push: p, state: "connected"}
+	return &Daemon{db: db, log: waLog.Noop, push: push.NewRouter(p, store.WebhookRouteStore{DB: db}, waLog.Noop), state: "connected"}
 }
 
 func jid(s string) types.JID { j, _ := types.ParseJID(s); return j }
@@ -310,7 +310,16 @@ func TestStarEnablesAllAndTypeSpecificFields(t *testing.T) {
 	for _, e := range evs {
 		seen[e["event"].(string)] = e
 	}
+	// Own-sent messages and reactions are suppressed under "*" (noise defaults).
+	// Stickers are also suppressed; remaining event types must still fire.
+	noisy := map[string]bool{"message.sent": true, "message.reaction": true}
 	for name := range fire {
+		if noisy[name] {
+			if seen[name] != nil {
+				t.Errorf("* must not push noisy event %s by default", name)
+			}
+			continue
+		}
 		if seen[name] == nil {
 			t.Errorf("* did not push %s", name)
 		}
@@ -324,7 +333,6 @@ func TestStarEnablesAllAndTypeSpecificFields(t *testing.T) {
 	chk("message.edited", "text", "edited text")
 	chk("message.edited", "message_id", "M1")
 	chk("message.revoked", "message_id", "M1")
-	chk("message.reaction", "emoji", "👍")
 	chk("presence.typing", "state", "composing")
 	chk("presence.update", "online", true)
 	chk("group.subject", "subject", "New Name")
@@ -334,6 +342,17 @@ func TestStarEnablesAllAndTypeSpecificFields(t *testing.T) {
 	chk("connection.state", "previous_state", "connected")
 	if ids, _ := seen["receipt.read"]["message_ids"].([]any); len(ids) != 1 || ids[0] != "M1" {
 		t.Errorf("receipt ids: %v", seen["receipt.read"])
+	}
+
+	// Explicit opt-in still delivers reactions (and their type-specific fields).
+	s2 := newSink()
+	defer s2.srv.Close()
+	p2 := newPusher(s2.srv.URL, "message.reaction")
+	d2 := newDaemon(t, p2)
+	allEvents(d2)["message.reaction"]()
+	p2.Close()
+	if evs := s2.events(t); len(evs) != 1 || evs[0]["emoji"] != "👍" {
+		t.Errorf("explicit message.reaction opt-in: %v", evs)
 	}
 }
 
@@ -376,7 +395,7 @@ func TestNothingPushedWhenDisabled(t *testing.T) {
 		f()
 	}
 	time.Sleep(100 * time.Millisecond)
-	if s.n() != 0 || d.push != nil {
+	if s.n() != 0 || d.push.Pusher() != nil {
 		t.Fatalf("push must be disabled, got %d POSTs", s.n())
 	}
 	recs, err := d.db.ReadMessages(alice, 10, 0)
@@ -455,5 +474,56 @@ func TestInitPushDisabledWithoutEnvFile(t *testing.T) {
 	os.Unsetenv("GROKBOT_WEBHOOK_SECRET")
 	if p := initPush(waLog.Noop); p != nil {
 		t.Fatal("push must be disabled without config")
+	}
+}
+
+func TestStickersSuppressedByDefault(t *testing.T) {
+	s := newSink()
+	defer s.srv.Close()
+	p := newPusher(s.srv.URL, "*")
+	d := newDaemon(t, p)
+	sticker := &waE2E.Message{StickerMessage: &waE2E.StickerMessage{Mimetype: proto.String("image/webp")}}
+	d.handleEvent(msg("ST1", alice, alice, false, false, sticker))
+	d.handleEvent(msg("TX1", alice, alice, false, false, text("not a sticker")))
+	p.Close()
+	evs := s.events(t)
+	if len(evs) != 1 || evs[0]["message_id"] != "TX1" {
+		t.Fatalf("stickers must be suppressed by default: %v", evs)
+	}
+}
+
+func TestWebhookRoutingPriorityIgnoreBatch(t *testing.T) {
+	s := newSink()
+	defer s.srv.Close()
+	p := newPusher(s.srv.URL)
+	d := newDaemon(t, p)
+	_, err := d.db.SetWebhookSettings(store.WebhookModeBatched, "1h")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.db.SetWebhookPriority(alice, 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.db.SetWebhookIgnore(bob); err != nil {
+		t.Fatal(err)
+	}
+	other := "15551230099@s.whatsapp.net"
+
+	d.handleEvent(msg("P1", alice, alice, false, false, text("priority")))
+	d.handleEvent(msg("I1", bob, bob, false, false, text("ignored")))
+	d.handleEvent(msg("B1", other, other, false, false, text("batched")))
+	time.Sleep(30 * time.Millisecond)
+	if s.n() != 1 || s.events(t)[0]["message_id"] != "P1" {
+		t.Fatalf("only priority should be instant: %v", s.events(t))
+	}
+	d.push.FlushNow()
+	p.Close()
+	evs := s.events(t)
+	if len(evs) != 2 || evs[1]["event"] != "message.batch" {
+		t.Fatalf("batched flush: %v", evs)
+	}
+	msgs, _ := evs[1]["messages"].([]any)
+	if len(msgs) != 1 {
+		t.Fatalf("batch should contain only the non-priority chat: %v", msgs)
 	}
 }

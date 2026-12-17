@@ -40,6 +40,8 @@ Via daemon (unix socket ~/.config/whatsapp/daemon.sock):
   wa link [--timeout SEC] [--wait]        start pairing; QR PNG at /workspace/whatsapp/link-qr.png
   wa refresh                              re-pull contacts + groups from server
   wa push-test                            send a synthetic push.test event to the webhook target(s); prints HTTP status
+  wa webhook status|set|priority|ignore|clear|list
+                                          SQLite webhook routing (instant/batched, priority, ignore)
 
 Daemon control:
   wa daemon start|stop|restart|status|run|logs
@@ -160,6 +162,8 @@ func main() {
 		var r map[string]any
 		must(daemonCall("/push-test", map[string]any{}, &r, 30*time.Second, true))
 		out(o, r, formatPushTest(r))
+	case "webhook":
+		cmdWebhook(o)
 	case "daemon":
 		cmdDaemon(o)
 	case "__resolve": // debug helper: resolve a chat argument without side effects

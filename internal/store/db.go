@@ -263,8 +263,10 @@ CREATE TABLE IF NOT EXISTS meta (
 	value TEXT NOT NULL
 );
 `
-	_, err := db.sql.Exec(schema)
-	return err
+	if _, err := db.sql.Exec(schema); err != nil {
+		return err
+	}
+	return db.migrateWebhook()
 }
 
 // CleanJID strips device suffixes like ":12" from user@server JIDs.
@@ -440,6 +442,29 @@ func (db *DB) RecordLIDMapping(lidRaw, pnRaw string) error {
 	_, _ = tx.Exec(`UPDATE reactions SET chat_jid = ? WHERE chat_jid = ?`, pn, lid)
 	_, _ = tx.Exec(`UPDATE OR IGNORE reactions SET sender_jid = ? WHERE sender_jid = ?`, pn, lid)
 	_, _ = tx.Exec(`DELETE FROM reactions WHERE sender_jid = ?`, lid)
+
+	// Migrate webhook_chat_rules keyed by @lid onto the canonical PN JID.
+	// If a PN rule already exists, keep it (do not overwrite) and drop the lid row.
+	var lidRule string
+	var lidExpires sql.NullInt64
+	var lidUpdated int64
+	err = tx.QueryRow(`SELECT rule, expires_at, updated_at FROM webhook_chat_rules WHERE chat_jid = ?`, lid).
+		Scan(&lidRule, &lidExpires, &lidUpdated)
+	if err == nil {
+		var pnExists int
+		_ = tx.QueryRow(`SELECT 1 FROM webhook_chat_rules WHERE chat_jid = ?`, pn).Scan(&pnExists)
+		if pnExists == 0 {
+			var expires any
+			if lidExpires.Valid {
+				expires = lidExpires.Int64
+			}
+			_, _ = tx.Exec(`
+				INSERT INTO webhook_chat_rules(chat_jid, rule, expires_at, updated_at)
+				VALUES(?, ?, ?, ?)
+			`, pn, lidRule, expires, lidUpdated)
+		}
+		_, _ = tx.Exec(`DELETE FROM webhook_chat_rules WHERE chat_jid = ?`, lid)
+	}
 
 	return tx.Commit()
 }
