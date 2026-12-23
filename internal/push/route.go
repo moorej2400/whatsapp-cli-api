@@ -2,6 +2,7 @@ package push
 
 import (
 	"encoding/json"
+	"strings"
 	"sync"
 	"time"
 )
@@ -11,6 +12,11 @@ type RouteStore interface {
 	WebhookDeliveryForChat(chatJID string) (decision string, err error)
 	BatchInterval() time.Duration
 	CleanupExpiredRules() (int, error)
+}
+
+// chatJIDEqual compares chat JIDs loosely (exact match after trim).
+func chatJIDEqual(a, b string) bool {
+	return strings.TrimSpace(a) == strings.TrimSpace(b)
 }
 
 // Decision constants mirrored from store (stringly typed to avoid an import cycle).
@@ -160,6 +166,47 @@ func (r *Router) FlushNow() {
 		return
 	}
 	r.flush()
+}
+
+// FlushChat immediately delivers any pending batched qualifying messages for chatJID
+// as individual instant events (so a newly auto-promoted chat does not wait for the
+// next batch tick). Returns the number of messages flushed. Other chats' pending
+// events are left in the batch buffer.
+func (r *Router) FlushChat(chatJID string) int {
+	if r == nil || r.push == nil || strings.TrimSpace(chatJID) == "" {
+		return 0
+	}
+	r.mu.Lock()
+	if r.closed || len(r.pending) == 0 {
+		r.mu.Unlock()
+		return 0
+	}
+	var keep, flush []Event
+	for _, e := range r.pending {
+		if chatJIDEqual(e.ChatJID, chatJID) {
+			flush = append(flush, e)
+		} else {
+			keep = append(keep, e)
+		}
+	}
+	r.pending = keep
+	if len(keep) == 0 && r.timer != nil {
+		r.timer.Stop()
+		r.timer = nil
+	}
+	n := len(flush)
+	if n > 0 {
+		r.flushWG.Add(1)
+	}
+	r.mu.Unlock()
+	if n == 0 {
+		return 0
+	}
+	defer r.flushWG.Done()
+	for _, e := range flush {
+		r.push.Enqueue(e)
+	}
+	return n
 }
 
 // Close drains any pending batch, waits for in-flight timer flushes, then closes the pusher.

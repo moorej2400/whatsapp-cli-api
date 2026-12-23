@@ -19,3 +19,8 @@ func (s WebhookRouteStore) BatchInterval() time.Duration {
 func (s WebhookRouteStore) CleanupExpiredRules() (int, error) {
 	return s.DB.CleanupExpiredWebhookRules()
 }
+
+func (s WebhookRouteStore) CleanupAllRules() (expired, idle int, err error) {
+	r, err := s.DB.CleanupWebhookRules()
+	return r.ExpiredRemoved, r.IdleRemoved, err
+}

@@ -37,10 +37,15 @@ func (d *Daemon) notifyMessage(info types.MessageInfo, p extract.ParsedMessage) 
 	if info.IsFromMe {
 		kind = push.EventMessageSent
 	}
+	cj, cn := d.chatRef(info.Chat)
+	if info.IsFromMe {
+		d.autoPromoteOnSend(cj)
+	} else {
+		d.touchPriorityActivity(cj)
+	}
 	if !d.push.Enabled(kind) {
 		return
 	}
-	cj, cn := d.chatRef(info.Chat)
 	sj, sn := d.senderRef(info.Sender, info.PushName)
 	d.push.Enqueue(push.NewMessage(kind, info.ID, cj, cn, sj, sn, info.IsGroup, info.IsFromMe,
 		info.Timestamp.Unix(), p.Text, p.MediaType, p.QuotedID))
@@ -48,12 +53,44 @@ func (d *Daemon) notifyMessage(info types.MessageInfo, p extract.ParsedMessage) 
 
 // notifyMessageSent pushes message.sent for a message sent through the wa CLI (whatsmeow does not echo these).
 func (d *Daemon) notifyMessageSent(chat types.JID, me, id string, ts int64, p extract.ParsedMessage) {
+	cj, cn := d.chatRef(chat)
+	d.autoPromoteOnSend(cj)
 	if !d.push.Enabled(push.EventMessageSent) {
 		return
 	}
-	cj, cn := d.chatRef(chat)
 	d.push.Enqueue(push.NewMessage(push.EventMessageSent, id, cj, cn, me, "", chat.Server == types.GroupServer, true,
 		ts, p.Text, p.MediaType, p.QuotedID))
+}
+
+// autoPromoteOnSend temporarily promotes chatJID to instant webhook delivery after a
+// user send (CLI or phone). Flushes any pending batched messages for that chat when
+// the chat newly becomes instant. Safe no-op when DB/push is nil or auto-TTL is off.
+func (d *Daemon) autoPromoteOnSend(chatJID string) {
+	if d == nil || d.db == nil || chatJID == "" {
+		return
+	}
+	defer func() { _ = recover() }()
+	res, err := d.db.AutoPromoteWebhookPriority(chatJID)
+	if err != nil {
+		d.log.Warnf("webhook auto-priority: %v", err)
+		return
+	}
+	if res.FlushPending && d.push != nil {
+		n := d.push.FlushChat(chatJID)
+		if n > 0 {
+			d.log.Infof("webhook auto-priority: flushed %d pending batched message(s) for %s", n, chatJID)
+		}
+	}
+}
+
+// touchPriorityActivity refreshes last_activity_at on inbound traffic for priority chats
+// so idle expiry does not prune actively receiving conversations.
+func (d *Daemon) touchPriorityActivity(chatJID string) {
+	if d == nil || d.db == nil || chatJID == "" {
+		return
+	}
+	defer func() { _ = recover() }()
+	_ = d.db.TouchWebhookRuleActivity(chatJID)
 }
 
 // notifyMessageChange pushes message.edited / message.revoked / message.reaction.

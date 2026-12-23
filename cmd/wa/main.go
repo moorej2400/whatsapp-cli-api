@@ -40,8 +40,8 @@ Via daemon (unix socket ~/.config/whatsapp/daemon.sock):
   wa link [--timeout SEC] [--wait]        start pairing; QR PNG at /workspace/whatsapp/link-qr.png
   wa refresh                              re-pull contacts + groups from server
   wa push-test                            send a synthetic push.test event to the webhook target(s); prints HTTP status
-  wa webhook status|set|priority|ignore|clear|list
-                                          SQLite webhook routing (instant/batched, priority, ignore)
+  wa webhook status|set|priority|ignore|clear|list|cleanup
+                                          SQLite webhook routing (instant/batched, priority, ignore, auto-priority)
 
 Daemon control:
   wa daemon start|stop|restart|status|run|logs
@@ -225,18 +225,28 @@ func cmdStatus(o opts) {
 	derr := daemonCall("/status", nil, &st, 3*time.Second, false)
 	wdPID := readPID(config.WatchdogPID)
 	wdAlive := wdPID > 0 && pidAlive(wdPID)
+	daemonPID := readPID(config.DaemonPIDPath)
+	daemonAlive := daemonPID > 0 && pidAlive(daemonPID)
 	res := map[string]any{"db": stats, "db_path": config.DBPath, "watchdog_pid": wdPID, "watchdog_running": wdAlive}
 	if derr == nil {
 		res["daemon"] = st
 	} else {
 		res["daemon_error"] = derr.Error()
+		if isTimeoutErr(derr) && daemonAlive {
+			res["daemon_unresponsive"] = true
+			res["daemon_pid"] = daemonPID
+		}
 	}
 	if o.jsonOut {
 		printJSON(res)
 		return
 	}
 	if derr != nil {
-		fmt.Printf("daemon: NOT RUNNING (%v)\n", derr)
+		if isTimeoutErr(derr) && daemonAlive {
+			fmt.Printf("daemon: UNRESPONSIVE (pid %d; %v)\n", daemonPID, derr)
+		} else {
+			fmt.Printf("daemon: NOT RUNNING (%v)\n", derr)
+		}
 	} else {
 		acct := st.Account
 		if st.PushName != "" {
@@ -638,6 +648,23 @@ type connErr struct{ error }
 func isConnErr(err error) bool {
 	var c connErr
 	return errors.As(err, &c)
+}
+
+// isTimeoutErr reports whether err is (or wraps) a client/context deadline — used to
+// distinguish a live-but-wedged daemon from one that is simply not running.
+func isTimeoutErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded) {
+		return true
+	}
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "timeout") || strings.Contains(msg, "deadline exceeded")
 }
 
 func daemonCallOnce(path string, body any, outV any, timeout time.Duration) error {

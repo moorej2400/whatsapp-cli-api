@@ -31,7 +31,7 @@ func TestWebhookSettingsSetBatchedAndValidate(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	s, err := db.SetWebhookSettings(WebhookModeBatched, "1h")
+	s, err := db.SetWebhookSettings(WebhookModeBatched, "1h", "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -41,13 +41,13 @@ func TestWebhookSettingsSetBatchedAndValidate(t *testing.T) {
 	if db.BatchIntervalDuration() != time.Hour {
 		t.Fatalf("interval duration: %v", db.BatchIntervalDuration())
 	}
-	if _, err := db.SetWebhookSettings("nope", ""); err == nil {
+	if _, err := db.SetWebhookSettings("nope", "", "", ""); err == nil {
 		t.Fatal("invalid mode must fail")
 	}
-	if _, err := db.SetWebhookSettings(WebhookModeBatched, "0"); err == nil {
+	if _, err := db.SetWebhookSettings(WebhookModeBatched, "0", "", ""); err == nil {
 		t.Fatal("invalid interval must fail")
 	}
-	s2, err := db.SetWebhookSettings(WebhookModeInstant, "")
+	s2, err := db.SetWebhookSettings(WebhookModeInstant, "", "", "")
 	if err != nil || s2.Mode != WebhookModeInstant {
 		t.Fatalf("back to instant: %+v %v", s2, err)
 	}
@@ -59,7 +59,7 @@ func TestWebhookPriorityIgnoreAndClear(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	_, _ = db.SetWebhookSettings(WebhookModeBatched, "30m")
+	_, _ = db.SetWebhookSettings(WebhookModeBatched, "30m", "", "")
 
 	alice := "15551230001@s.whatsapp.net"
 	bob := "15551230002@s.whatsapp.net"
@@ -97,8 +97,7 @@ func TestWebhookPriorityIgnoreAndClear(t *testing.T) {
 	}
 
 	// Force-expire the temporary rule by rewriting expires_at into the past.
-	_, err = db.sql.Exec(`UPDATE webhook_chat_rules SET expires_at = ? WHERE chat_jid = ?`, time.Now().Unix()-1, grp)
-	if err != nil {
+	if err := db.TestingForceExpireWebhookRule(grp, time.Now().Unix()-1); err != nil {
 		t.Fatal(err)
 	}
 	if d, _ := db.WebhookDeliveryForChat(grp); d != WebhookBatch {
@@ -201,5 +200,202 @@ func TestWebhookSchemaMigratesOnOpen(t *testing.T) {
 	_, err = db2.SetWebhookPriority("15551230001@s.whatsapp.net", time.Minute)
 	if err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestWebhookSettingsAutoPriorityAndIdleDefaults(t *testing.T) {
+	db, err := Open(filepath.Join(t.TempDir(), "w.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	s, err := db.GetWebhookSettings()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.AutoPriorityTTL != "24h" {
+		t.Fatalf("auto ttl default: %q", s.AutoPriorityTTL)
+	}
+	if s.PriorityIdleExpiry != "7d" {
+		t.Fatalf("idle default: %q", s.PriorityIdleExpiry)
+	}
+	if db.AutoPriorityTTLDuration() != DefaultAutoPriorityTTL {
+		t.Fatalf("auto ttl dur: %v", db.AutoPriorityTTLDuration())
+	}
+	if db.PriorityIdleExpiryDuration() != DefaultPriorityIdleExpiry {
+		t.Fatalf("idle dur: %v", db.PriorityIdleExpiryDuration())
+	}
+
+	s, err = db.SetWebhookSettings("", "", "off", "0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.AutoPriorityTTL != "off" || s.PriorityIdleExpiry != "off" {
+		t.Fatalf("disabled: %+v", s)
+	}
+	if db.AutoPriorityTTLDuration() != 0 || db.PriorityIdleExpiryDuration() != 0 {
+		t.Fatal("durations should be 0 when off")
+	}
+	s, err = db.SetWebhookSettings("", "", "7d", "48h")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 48h normalizes to compact "2d".
+	if s.AutoPriorityTTL != "7d" || s.PriorityIdleExpiry != "2d" {
+		t.Fatalf("set durations: %+v", s)
+	}
+}
+
+func TestAutoPromoteWebhookPriority(t *testing.T) {
+	db, err := Open(filepath.Join(t.TempDir(), "auto.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	_, _ = db.SetWebhookSettings(WebhookModeBatched, "1h", "1h", "7d")
+
+	alice := "15551230001@s.whatsapp.net"
+	bob := "15551230002@s.whatsapp.net"
+	carol := "15551230003@s.whatsapp.net"
+	dave := "15551230004@s.whatsapp.net"
+
+	// Fresh chat → auto promote + flush.
+	res, err := db.AutoPromoteWebhookPriority(alice)
+	if err != nil || !res.Promoted || !res.FlushPending || res.Rule == nil || res.Rule.Source != WebhookSourceAuto {
+		t.Fatalf("promote alice: %+v %v", res, err)
+	}
+	if d, _ := db.WebhookDeliveryForChat(alice); d != WebhookInstant {
+		t.Fatalf("alice should be instant, got %s", d)
+	}
+
+	// Refresh TTL on already-auto chat (still promoted, no flush needed).
+	res2, err := db.AutoPromoteWebhookPriority(alice)
+	if err != nil || !res2.Promoted || res2.FlushPending {
+		t.Fatalf("refresh alice: %+v %v", res2, err)
+	}
+
+	// Ignore is never overridden.
+	if _, err := db.SetWebhookIgnore(bob); err != nil {
+		t.Fatal(err)
+	}
+	res, err = db.AutoPromoteWebhookPriority(bob)
+	if err != nil || res.Promoted || res.SkippedReason != "ignore" {
+		t.Fatalf("ignore skip: %+v %v", res, err)
+	}
+
+	// Permanent priority left alone.
+	if _, err := db.SetWebhookPriority(carol, 0); err != nil {
+		t.Fatal(err)
+	}
+	res, err = db.AutoPromoteWebhookPriority(carol)
+	if err != nil || res.Promoted || res.SkippedReason != "permanent" {
+		t.Fatalf("permanent skip: %+v %v", res, err)
+	}
+	rule, _ := db.GetWebhookChatRule(carol)
+	if rule == nil || rule.Source != WebhookSourceManual || rule.ExpiresAt != nil {
+		t.Fatalf("carol still permanent manual: %+v", rule)
+	}
+
+	// Manual temp with longer TTL is not shortened.
+	if _, err := db.SetWebhookPriority(dave, 48*time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	before, _ := db.GetWebhookChatRule(dave)
+	res, err = db.AutoPromoteWebhookPriority(dave)
+	if err != nil || res.Promoted || res.SkippedReason != "longer_ttl" {
+		t.Fatalf("longer ttl skip: %+v %v", res, err)
+	}
+	after, _ := db.GetWebhookChatRule(dave)
+	if after == nil || after.ExpiresAt == nil || before.ExpiresAt == nil || *after.ExpiresAt != *before.ExpiresAt {
+		t.Fatalf("dave expiry changed: before=%v after=%v", before, after)
+	}
+
+	// Disabled auto-priority.
+	_, _ = db.SetWebhookSettings("", "", "off", "")
+	res, err = db.AutoPromoteWebhookPriority("15551230099@s.whatsapp.net")
+	if err != nil || !res.Disabled || res.Promoted {
+		t.Fatalf("disabled: %+v %v", res, err)
+	}
+}
+
+func TestCleanupExpiredAndIdle(t *testing.T) {
+	db, err := Open(filepath.Join(t.TempDir(), "clean.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	_, _ = db.SetWebhookSettings(WebhookModeBatched, "30m", "1h", "1h")
+
+	a := "15551230001@s.whatsapp.net"
+	b := "15551230002@s.whatsapp.net"
+	c := "15551230003@s.whatsapp.net"
+
+	if _, err := db.SetWebhookPriority(a, time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	res, err := db.AutoPromoteWebhookPriority(b)
+	if err != nil || !res.Promoted {
+		t.Fatalf("promote b: %+v %v", res, err)
+	}
+	// Make b idle (activity far in the past) but not expired.
+	if err := db.TestingForceExpireWebhookRule(b, time.Now().Unix()+3600); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.TestingSetWebhookActivity(b, time.Now().Unix()-int64((2*time.Hour)/time.Second)); err != nil {
+		t.Fatal(err)
+	}
+
+	// Permanent manual must survive idle cleanup.
+	if _, err := db.SetWebhookPriority(c, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.TestingSetWebhookActivity(c, time.Now().Unix()-int64((48*time.Hour)/time.Second)); err != nil {
+		t.Fatal(err)
+	}
+
+	// Create expired auto rule last so lazy cleanup in earlier calls cannot remove it first.
+	_, _ = db.ClearWebhookChatRule(a)
+	if _, err := db.AutoPromoteWebhookPriority(a); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.TestingForceExpireWebhookRule(a, time.Now().Unix()-10); err != nil {
+		t.Fatal(err)
+	}
+
+	out, err := db.CleanupWebhookRules()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.ExpiredRemoved < 1 {
+		t.Fatalf("expected expired removed, got %+v", out)
+	}
+	if out.IdleRemoved < 1 {
+		t.Fatalf("expected idle removed, got %+v", out)
+	}
+	if rule, _ := db.GetWebhookChatRule(c); rule == nil || rule.ExpiresAt != nil {
+		t.Fatalf("permanent rule must survive: %+v", rule)
+	}
+	if rule, _ := db.GetWebhookChatRule(a); rule != nil {
+		t.Fatal("expired a should be gone")
+	}
+	if rule, _ := db.GetWebhookChatRule(b); rule != nil {
+		t.Fatal("idle auto b should be gone")
+	}
+}
+
+func TestWebhookSourceVisibleInList(t *testing.T) {
+	db, err := Open(filepath.Join(t.TempDir(), "src.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	_, _ = db.SetWebhookSettings("", "", "1h", "")
+	alice := "15551230001@s.whatsapp.net"
+	if _, err := db.AutoPromoteWebhookPriority(alice); err != nil {
+		t.Fatal(err)
+	}
+	rules, err := db.ListWebhookChatRules()
+	if err != nil || len(rules) != 1 || rules[0].Source != WebhookSourceAuto {
+		t.Fatalf("list source: %+v %v", rules, err)
 	}
 }

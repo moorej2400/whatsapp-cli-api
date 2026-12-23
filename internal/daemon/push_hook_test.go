@@ -497,7 +497,7 @@ func TestWebhookRoutingPriorityIgnoreBatch(t *testing.T) {
 	defer s.srv.Close()
 	p := newPusher(s.srv.URL)
 	d := newDaemon(t, p)
-	_, err := d.db.SetWebhookSettings(store.WebhookModeBatched, "1h")
+	_, err := d.db.SetWebhookSettings(store.WebhookModeBatched, "1h", "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
