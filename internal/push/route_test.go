@@ -262,3 +262,32 @@ func TestRouterCloseWaitsForInFlightFlush(t *testing.T) {
 		t.Fatal("expected batches delivered across Close/flush races")
 	}
 }
+
+func TestRouterFlushChatDeliversOnlyThatChat(t *testing.T) {
+	sink := newMock(200)
+	defer sink.srv.Close()
+	p := New(Config{URL: sink.srv.URL, Secret: testSecret})
+	alice := "15551230001@s.whatsapp.net"
+	bob := "15551230002@s.whatsapp.net"
+	store := &memRoute{defaultDec: DecisionBatch, interval: time.Hour}
+	r := NewRouter(p, store, nil)
+	r.Enqueue(NewMessage(EventMessageReceived, "A1", alice, "A", alice, "A", false, false, 0, "a", "", ""))
+	r.Enqueue(NewMessage(EventMessageReceived, "B1", bob, "B", bob, "B", false, false, 0, "b", "", ""))
+	n := r.FlushChat(alice)
+	if n != 1 {
+		t.Fatalf("flushed %d, want 1", n)
+	}
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for time.Now().Before(deadline) && sink.count() < 1 {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if sink.count() != 1 || sink.events()[0]["message_id"] != "A1" {
+		t.Fatalf("want alice instant after flush: %v", sink.events())
+	}
+	// Bob still pending until FlushNow.
+	r.FlushNow()
+	r.Close()
+	if sink.count() != 2 || sink.events()[1]["event"] != "message.batch" {
+		t.Fatalf("bob batch: %v", sink.events())
+	}
+}

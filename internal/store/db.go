@@ -445,11 +445,11 @@ func (db *DB) RecordLIDMapping(lidRaw, pnRaw string) error {
 
 	// Migrate webhook_chat_rules keyed by @lid onto the canonical PN JID.
 	// If a PN rule already exists, keep it (do not overwrite) and drop the lid row.
-	var lidRule string
+	var lidRule, lidSource string
 	var lidExpires sql.NullInt64
-	var lidUpdated int64
-	err = tx.QueryRow(`SELECT rule, expires_at, updated_at FROM webhook_chat_rules WHERE chat_jid = ?`, lid).
-		Scan(&lidRule, &lidExpires, &lidUpdated)
+	var lidUpdated, lidActivity int64
+	err = tx.QueryRow(`SELECT rule, expires_at, COALESCE(source, 'manual'), COALESCE(last_activity_at, 0), updated_at FROM webhook_chat_rules WHERE chat_jid = ?`, lid).
+		Scan(&lidRule, &lidExpires, &lidSource, &lidActivity, &lidUpdated)
 	if err == nil {
 		var pnExists int
 		_ = tx.QueryRow(`SELECT 1 FROM webhook_chat_rules WHERE chat_jid = ?`, pn).Scan(&pnExists)
@@ -458,10 +458,16 @@ func (db *DB) RecordLIDMapping(lidRaw, pnRaw string) error {
 			if lidExpires.Valid {
 				expires = lidExpires.Int64
 			}
+			if lidSource == "" {
+				lidSource = WebhookSourceManual
+			}
+			if lidActivity == 0 {
+				lidActivity = lidUpdated
+			}
 			_, _ = tx.Exec(`
-				INSERT INTO webhook_chat_rules(chat_jid, rule, expires_at, updated_at)
-				VALUES(?, ?, ?, ?)
-			`, pn, lidRule, expires, lidUpdated)
+				INSERT INTO webhook_chat_rules(chat_jid, rule, expires_at, source, last_activity_at, updated_at)
+				VALUES(?, ?, ?, ?, ?, ?)
+			`, pn, lidRule, expires, lidSource, lidActivity, lidUpdated)
 		}
 		_, _ = tx.Exec(`DELETE FROM webhook_chat_rules WHERE chat_jid = ?`, lid)
 	}

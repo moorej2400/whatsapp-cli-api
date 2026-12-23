@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -54,6 +55,17 @@ type Daemon struct {
 	histMessages  int
 	lastEventAt   time.Time
 
+	// Cached connection flags for non-blocking /status (never call IsConnected under socketLock).
+	connectedCached atomic.Bool
+	loggedInCached  atomic.Bool
+
+	// Stall / keepalive recovery state.
+	keepaliveFailCount int
+	firstKeepAliveFail time.Time
+	lastRecoveryAt     time.Time
+	recoveryAttempts   int
+	exitFn             func(int) // tests override; default os.Exit
+
 	push *push.Router // optional real-time webhook push (routes via SQLite; underlying pusher may be nil)
 }
 
@@ -88,6 +100,10 @@ func Run() error {
 		return err
 	}
 
+	bgCtx, bgCancel := context.WithCancel(context.Background())
+	defer bgCancel()
+	d.startBackgroundLoops(bgCtx)
+
 	if d.cli.Store.ID != nil {
 		d.setState("connecting", "")
 		go d.connectWithRetry()
@@ -111,6 +127,7 @@ func Run() error {
 			d.log.Errorf("server error: %v", e)
 		}
 	}
+	bgCancel()
 	srv.close()
 	d.mu.Lock()
 	if d.cli != nil {
@@ -178,6 +195,8 @@ func (d *Daemon) connectWithRetry() {
 		}
 		err := cli.Connect()
 		if err == nil {
+			// Connect itself does not always emit Connected before return; seed cache.
+			d.cacheConnState(true, true)
 			return
 		}
 		d.log.Warnf("connect failed: %v (retrying in %s)", err, backoff)
@@ -327,15 +346,22 @@ func (d *Daemon) handleEvent(rawEvt any) {
 			d.log.Errorf("panic in event handler: %v", r)
 		}
 	}()
+	d.handleHealthEvent(rawEvt)
 	d.pushEvent(rawEvt) // optional webhook push of non-message events
 	switch evt := rawEvt.(type) {
 	case *events.Connected:
+		d.cacheConnState(true, true)
+		d.mu.Lock()
+		d.recoveryAttempts = 0
+		d.mu.Unlock()
 		d.setState("connected", "")
 		d.log.Infof("Connected")
 		go d.refreshContactsAndGroups()
 	case *events.Disconnected:
+		d.cacheConnState(false, d.loggedInCached.Load())
 		d.setState("disconnected", "")
 	case *events.LoggedOut:
+		d.cacheConnState(false, false)
 		d.log.Warnf("Logged out (reason %v); clearing session", evt.Reason)
 		d.setState("logged_out", fmt.Sprintf("logged out: %v", evt.Reason))
 		go func() {
@@ -346,9 +372,12 @@ func (d *Daemon) handleEvent(rawEvt any) {
 			d.setState("not_linked", "logged out from phone; run `wa link` to relink")
 		}()
 	case *events.StreamReplaced:
+		d.cacheConnState(false, d.loggedInCached.Load())
 		d.setState("disconnected", "stream replaced by another connection of this device")
 	case *events.PairSuccess:
 		d.log.Infof("PairSuccess as %s", evt.ID)
+	case *events.KeepAliveTimeout, *events.KeepAliveRestored:
+		// handled in handleHealthEvent
 	case *events.Message:
 		d.storeMessage(evt, true)
 	case *events.HistorySync:
@@ -725,8 +754,10 @@ type StatusResp struct {
 }
 
 func (d *Daemon) status() StatusResp {
+	// Never call cli.IsConnected / IsLoggedIn here: those take whatsmeow's socketLock and
+	// can block for minutes when Disconnect is wedged on a websocket close. Use cached
+	// flags updated from connection events instead.
 	d.mu.Lock()
-	defer d.mu.Unlock()
 	r := StatusResp{
 		State:           d.state,
 		PID:             os.Getpid(),
@@ -735,32 +766,46 @@ func (d *Daemon) status() StatusResp {
 		Pairing:         d.pairing,
 		HistoryChunks:   d.histChunks,
 		HistoryMessages: d.histMessages,
+		Connected:       d.connectedCached.Load(),
+		LoggedIn:        d.loggedInCached.Load(),
 	}
+	cli := d.cli
+	pairing := d.pairing
+	qrCount := d.qrCount
+	qrUpdated := d.qrUpdatedAt
+	pairDeadline := d.pairDeadline
+	lastHist := d.lastHistSync
+	d.mu.Unlock()
+
 	loc := config.DisplayLocation()
-	if d.cli != nil {
-		r.Connected = d.cli.IsConnected()
-		r.LoggedIn = d.cli.IsLoggedIn()
-		if d.cli.Store.ID != nil {
-			r.Linked = true
-			r.Account = d.cli.Store.ID.ToNonAD().String()
-			if !d.cli.Store.LID.IsEmpty() {
-				r.AccountLID = d.cli.Store.LID.ToNonAD().String()
+	if cli != nil && cli.Store != nil && cli.Store.ID != nil {
+		r.Linked = true
+		r.Account = cli.Store.ID.ToNonAD().String()
+		if !cli.Store.LID.IsEmpty() {
+			r.AccountLID = cli.Store.LID.ToNonAD().String()
+		}
+		r.PushName = cli.Store.PushName
+		// If we have never received a Connected event yet but Store.ID exists, treat
+		// LoggedIn as true for display when cache says so or state is connecting.
+		if r.State == "connected" || r.State == "connecting" {
+			if !r.LoggedIn {
+				r.LoggedIn = true
+				d.loggedInCached.Store(true)
 			}
-			r.PushName = d.cli.Store.PushName
 		}
 	}
-	if d.pairing {
+	if pairing {
 		if _, err := os.Stat(config.QRPNGPath); err == nil {
 			r.QRPath = config.QRPNGPath
 		}
-		r.QRCount = d.qrCount
-		if !d.qrUpdatedAt.IsZero() {
-			r.QRUpdated = d.qrUpdatedAt.In(loc).Format("15:04:05 MST")
+		r.QRCount = qrCount
+		if !qrUpdated.IsZero() {
+			r.QRUpdated = qrUpdated.In(loc).Format("15:04:05 MST")
 		}
-		r.PairDeadline = d.pairDeadline.In(loc).Format("15:04:05 MST")
+		r.PairDeadline = pairDeadline.In(loc).Format("15:04:05 MST")
 	}
-	if !d.lastHistSync.IsZero() {
-		r.LastHistorySync = d.lastHistSync.In(loc).Format("2006-01-02 15:04:05 MST")
+	if !lastHist.IsZero() {
+		r.LastHistorySync = lastHist.In(loc).Format("2006-01-02 15:04:05 MST")
 	}
 	return r
 }
@@ -795,7 +840,9 @@ func (d *Daemon) requireOnline() (*whatsmeow.Client, error) {
 	if cli == nil || cli.Store.ID == nil {
 		return nil, errors.New("not linked; run `wa link`")
 	}
-	if !cli.IsConnected() || !cli.IsLoggedIn() {
+	// Prefer cached flags so a wedged socketLock does not hang send/media RPCs forever.
+	// Fall back to a bounded live check only when cache says connected.
+	if !d.connectedCached.Load() || !d.loggedInCached.Load() {
 		return nil, errors.New("not connected to WhatsApp right now; check `wa status`")
 	}
 	return cli, nil

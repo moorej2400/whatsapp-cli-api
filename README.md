@@ -40,7 +40,7 @@ wa link [--timeout SEC] [--wait]                      # start pairing, writes QR
 wa refresh                                            # re-pull contacts + groups
 wa daemon start|stop|restart|status|logs|run
 wa push-test                                          # send a synthetic push.test event to the webhook target(s), prints HTTP status
-wa webhook status|set|priority|ignore|clear|list      # SQLite webhook routing (instant/batched, priority, ignore)
+wa webhook status|set|priority|ignore|clear|list|cleanup  # SQLite webhook routing (instant/batched, priority, ignore, auto-priority)
 ```
 
 `<chat>` can be a name (fuzzy match), a phone number in any format (e.g. `+1 555 123 4567`), or a JID such as
@@ -77,6 +77,11 @@ Never commit or share the QR image, `session.db`, or `wa.db` — they grant acce
 ### Keeping the daemon alive
 
 `scripts/watchdog.sh` (flock single-instance) runs `wa daemon run` and restarts it on crash with backoff (2s→60s).
+It also probes `/status` over the unix socket every ~30s (after a startup grace); consecutive failures mean a
+live-but-wedged daemon is SIGTERM'd (then SIGKILL) so it can restart. Override with `WA_WATCHDOG_HEALTH_*` /
+`WA_WATCHDOG_STARTUP_GRACE`. The daemon itself monitors keepalive stalls and forces reconnect (or exits non-zero
+for the watchdog) when the websocket locks up. `wa status` distinguishes **UNRESPONSIVE** (process alive, socket
+timed out) from **NOT RUNNING**.
 `scripts/ensure-daemon.sh` starts the watchdog if it is not running; call it from `~/.profile`/`~/.bashrc` or a cron/systemd unit.
 `wa daemon stop` stops both. Any command that needs the daemon will auto-start it.
 
@@ -115,18 +120,23 @@ Delivery mode and per-chat overrides live in `wa.db` (not the env file), so a bo
 wa webhook status                         # global mode + rules (--json OK)
 wa webhook set --mode instant             # default out of the box
 wa webhook set --mode batched --interval 30m
-wa webhook priority <chat>                # always instant for this chat
-wa webhook priority <chat> --ttl 15m      # temporary priority (auto-expires)
+wa webhook set --auto-priority-ttl 24h    # or off/0 to disable auto-promote on send
+wa webhook set --priority-idle-expiry 7d  # prune idle auto-priority rules; off/0 disables
+wa webhook priority <chat>                # always instant for this chat (manual)
+wa webhook priority <chat> --ttl 15m      # temporary priority (manual; auto-expires)
 wa webhook ignore <chat>                  # never alert for this chat
 wa webhook clear <chat>                   # remove per-chat rule
 wa webhook list
+wa webhook cleanup                        # prune expired + idle auto-priority rules now
 ```
 
 | Setting | Default | Meaning |
 |---|---|---|
 | Global mode | **instant** | Every non-ignored chat delivers qualifying incoming messages immediately. |
 | Batch interval | `30m` (used when mode=`batched`) | Qualifying messages for non-priority chats accumulate and flush as one `message.batch` payload. Empty batches are never sent. |
-| Priority chats | none | Always instant, even when the global mode is batched. Temporary priority takes a `--ttl` / duration (`15m`, `1h`, …) and reverts automatically when it expires. |
+| Auto-priority TTL | `24h` | When you send in a chat (`wa send` or from your phone), that chat is temporarily promoted to instant delivery. TTL **refreshes on each subsequent send**. Set to `off` / `0` to disable. Does not override `ignore`, permanent manual priority, or a manual temp priority that already has a longer expiry. On promotion, any pending batched messages for that chat are flushed immediately. Rules are tagged `source=auto` vs `source=manual` in `wa webhook list`. |
+| Priority idle expiry | `7d` | Background (hourly) and `wa webhook cleanup` remove **auto** temporary priority rules with no activity for this window. Permanent rules are never idle-pruned. Set to `off` / `0` to disable. |
+| Priority chats | none | Always instant, even when the global mode is batched. Temporary priority takes a `--ttl` / duration (`15m`, `1h`, `7d`, …) and reverts automatically when it expires. |
 | Ignored chats | none | Never trigger webhook alerts for **any** chat-scoped event (messages, edits, receipts, presence, …), instant or batched. |
 
 Only **qualifying** `message.received` events participate in instant/batch/priority routing (not own-sent, reactions, or stickers). Other enabled event types still deliver instantly when opted in via env, except they are still dropped for ignored chats.
@@ -226,7 +236,7 @@ Verify on the receiver: compute HMAC-SHA256 over the **raw bytes** with the shar
    ```
 3. Restart the daemon (`wa daemon stop && wa daemon start`); the log says `webhook push enabled`.
 4. Run `wa push-test`: it sends a synthetic `push.test` event to each target and prints the HTTP status per target (target names only, never URLs or secrets). It sends no WhatsApp message.
-5. Optionally tune routing in SQLite: `wa webhook set --mode batched --interval 1h`, `wa webhook priority "Example Contact" --ttl 20m`, `wa webhook ignore "Example Group"`.
+5. Optionally tune routing in SQLite: `wa webhook set --mode batched --interval 1h`, `wa webhook set --auto-priority-ttl 24h`, `wa webhook priority "Example Contact" --ttl 20m`, `wa webhook ignore "Example Group"`.
 6. In the routine, branch on `event`, `chat_jid`, `sender_jid` or `text` from the payload (and `messages` for `message.batch`).
 
 ### Delivery behaviour
