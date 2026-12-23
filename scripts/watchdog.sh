@@ -89,14 +89,24 @@ while :; do
   child=$!
 
   fails=0
+  # Sleep in short slices so an early daemon exit is noticed within ~1s, not only
+  # after a full HEALTH_INTERVAL wait.
+  slice=1
+  if [ "$HEALTH_INTERVAL" -lt 1 ]; then slice=1; fi
+  elapsed=0
   while kill -0 "$child" 2>/dev/null; do
     [ -e "$STOP" ] && break
-    sleep "$HEALTH_INTERVAL" &
+    sleep "$slice" &
     wait $! 2>/dev/null || true
     [ -e "$STOP" ] && break
     if ! kill -0 "$child" 2>/dev/null; then
       break
     fi
+    elapsed=$(( elapsed + slice ))
+    if [ "$elapsed" -lt "$HEALTH_INTERVAL" ]; then
+      continue
+    fi
+    elapsed=0
     now=$(date +%s)
     age=$(( now - start ))
     if [ "$age" -lt "$STARTUP_GRACE" ]; then

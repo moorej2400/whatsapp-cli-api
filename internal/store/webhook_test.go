@@ -1,9 +1,12 @@
 package store
 
 import (
+	"database/sql"
 	"path/filepath"
 	"testing"
 	"time"
+
+	_ "github.com/mattn/go-sqlite3"
 )
 
 func TestWebhookSettingsDefaultInstant(t *testing.T) {
@@ -397,5 +400,60 @@ func TestWebhookSourceVisibleInList(t *testing.T) {
 	rules, err := db.ListWebhookChatRules()
 	if err != nil || len(rules) != 1 || rules[0].Source != WebhookSourceAuto {
 		t.Fatalf("list source: %+v %v", rules, err)
+	}
+}
+
+func TestWebhookMigratesLegacyFourColumnTable(t *testing.T) {
+	// Simulate a PR #1 database: webhook_chat_rules without source / last_activity_at.
+	path := filepath.Join(t.TempDir(), "legacy.db")
+	raw, err := sql.Open("sqlite3", "file:"+path+"?_busy_timeout=5000")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = raw.Exec(`
+CREATE TABLE webhook_chat_rules (
+	chat_jid   TEXT PRIMARY KEY,
+	rule       TEXT NOT NULL CHECK(rule IN ('priority','ignore')),
+	expires_at INTEGER,
+	updated_at INTEGER NOT NULL
+);
+CREATE INDEX idx_webhook_rules_expires ON webhook_chat_rules(expires_at);
+INSERT INTO webhook_chat_rules(chat_jid, rule, expires_at, updated_at)
+VALUES('15551230001@s.whatsapp.net', 'priority', NULL, 1700000000);
+`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := raw.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	db, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open must migrate legacy webhook_chat_rules: %v", err)
+	}
+	defer db.Close()
+
+	cols, err := db.tableColumns("webhook_chat_rules")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cols["source"] || !cols["last_activity_at"] {
+		t.Fatalf("expected source + last_activity_at columns, got %v", cols)
+	}
+	var idx int
+	err = db.sql.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_webhook_rules_activity'`).Scan(&idx)
+	if err != nil || idx != 1 {
+		t.Fatalf("activity index missing: %d %v", idx, err)
+	}
+	rule, err := db.GetWebhookChatRule("15551230001@s.whatsapp.net")
+	if err != nil || rule == nil || rule.Rule != WebhookRulePriority {
+		t.Fatalf("legacy row: %+v %v", rule, err)
+	}
+	if rule.Source != WebhookSourceManual {
+		t.Fatalf("legacy source default: %q", rule.Source)
+	}
+	if _, err := db.SetWebhookPriority("15551230002@s.whatsapp.net", time.Minute); err != nil {
+		t.Fatalf("post-migration write: %v", err)
 	}
 }

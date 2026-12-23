@@ -12,7 +12,9 @@ import (
 var (
 	// HealthCheckInterval is how often the daemon inspects connection health.
 	HealthCheckInterval = 30 * time.Second
-	// StallNoEventThreshold: while state==connected, no WhatsApp events for this long → stall.
+	// StallNoEventThreshold: while stuck in connecting/disconnected, no progress
+	// for this long → stall. Not used while state==connected (healthy keepalives
+	// do not emit events, so idle connected time is not a stall signal).
 	StallNoEventThreshold = 10 * time.Minute
 	// KeepAliveStallCount: consecutive KeepAliveTimeout events before forced recovery.
 	KeepAliveStallCount = 3
@@ -22,6 +24,9 @@ var (
 	MaxRecoveryAttempts = 3
 	// WebhookCleanupInterval for periodic expired/idle rule pruning.
 	WebhookCleanupInterval = time.Hour
+	// resetConnectionTimeout: how long to wait for ResetConnection before treating
+	// the socket lock as wedged and exiting for the watchdog.
+	resetConnectionTimeout = 15 * time.Second
 )
 
 // cacheConnState stores connection flags without calling whatsmeow under socketLock.
@@ -117,49 +122,43 @@ func (d *Daemon) healthMonitorLoop(ctx context.Context) {
 	}
 }
 
-func (d *Daemon) checkConnectionHealth() {
+// stallReason returns a non-empty reason when the connection looks wedged.
+// While connected, only sustained KeepAliveTimeout counts — idle time since
+// lastEventAt is NOT a stall (healthy keepalives do not emit handleEvent events).
+func (d *Daemon) stallReason() string {
 	d.mu.Lock()
 	state := d.state
 	lastEvent := d.lastEventAt
 	kaFails := d.keepaliveFailCount
 	firstKA := d.firstKeepAliveFail
+	d.mu.Unlock()
+
+	if state == "not_linked" || state == "pairing" || state == "logged_out" {
+		return ""
+	}
+
+	if kaFails >= KeepAliveStallCount && !firstKA.IsZero() && time.Since(firstKA) >= RecoveryCooldown {
+		return "sustained keepalive failures"
+	}
+
+	// Wedged disconnect/reconnect: stuck in connecting/disconnected too long with no progress.
+	if (state == "connecting" || state == "disconnected") && !lastEvent.IsZero() && time.Since(lastEvent) >= StallNoEventThreshold {
+		return "stuck in " + state
+	}
+	return ""
+}
+
+func (d *Daemon) checkConnectionHealth() {
+	reason := d.stallReason()
+	if reason == "" {
+		return
+	}
+
+	d.mu.Lock()
 	lastRecovery := d.lastRecoveryAt
 	attempts := d.recoveryAttempts
 	d.mu.Unlock()
 
-	if state == "not_linked" || state == "pairing" || state == "logged_out" {
-		return
-	}
-
-	stalled := false
-	reason := ""
-	if kaFails >= KeepAliveStallCount && !firstKA.IsZero() && time.Since(firstKA) >= RecoveryCooldown {
-		stalled = true
-		reason = "sustained keepalive failures"
-	}
-	if state == "connected" && !lastEvent.IsZero() && time.Since(lastEvent) >= StallNoEventThreshold {
-		// Only treat as stall if we also believe we should be receiving traffic
-		// (connected cache true) — avoid false positives right after connect.
-		if d.connectedCached.Load() {
-			stalled = true
-			if reason == "" {
-				reason = "no events while connected"
-			} else {
-				reason += " + no events"
-			}
-		}
-	}
-	// Wedged disconnect/reconnect: stuck in connecting/disconnected too long with no progress.
-	if (state == "connecting" || state == "disconnected") && !lastEvent.IsZero() && time.Since(lastEvent) >= StallNoEventThreshold {
-		stalled = true
-		if reason == "" {
-			reason = "stuck in " + state
-		}
-	}
-
-	if !stalled {
-		return
-	}
 	if !lastRecovery.IsZero() && time.Since(lastRecovery) < RecoveryCooldown {
 		return
 	}
@@ -170,6 +169,14 @@ func (d *Daemon) checkConnectionHealth() {
 
 func (d *Daemon) attemptConnectionRecovery(reason string) {
 	d.mu.Lock()
+	// Prior attempts already used up the budget without a lasting Connected restore.
+	// Exit for the watchdog instead of trying again.
+	if d.recoveryAttempts >= MaxRecoveryAttempts {
+		d.mu.Unlock()
+		d.log.Errorf("connection recovery: %d attempts without lasting recovery; exiting for watchdog restart", d.recoveryAttempts)
+		d.exitForWatchdog(3)
+		return
+	}
 	d.lastRecoveryAt = time.Now()
 	d.recoveryAttempts++
 	attempts := d.recoveryAttempts
@@ -180,9 +187,9 @@ func (d *Daemon) attemptConnectionRecovery(reason string) {
 		return
 	}
 
-	// Prefer ResetConnection (forces auto-reconnect) when available; fall back to
-	// Disconnect + connectWithRetry. Run off the health ticker goroutine's critical path
-	// with a bounded wait so we do not hold anything if socketLock is wedged.
+	// ResetConnection forces whatsmeow's internal auto-reconnect. Do NOT also call
+	// connectWithRetry — that races / double-connects with the library's own loop.
+	// Bound the wait so a wedged socketLock cannot hang the health monitor forever.
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -191,24 +198,17 @@ func (d *Daemon) attemptConnectionRecovery(reason string) {
 	}()
 	select {
 	case <-done:
-		d.log.Infof("connection recovery: ResetConnection completed (%s)", reason)
+		d.log.Infof("connection recovery: ResetConnection completed (attempt %d, %s); waiting for reconnect", attempts, reason)
 		d.setState("connecting", "stall recovery: "+reason)
-		go d.connectWithRetry()
-		// Give reconnect a chance; if still bad after MaxRecoveryAttempts, exit for watchdog.
 		d.mu.Lock()
 		d.keepaliveFailCount = 0
 		d.firstKeepAliveFail = time.Time{}
 		d.mu.Unlock()
-	case <-time.After(15 * time.Second):
+		// Do not exit here — give this attempt time to restore Connected before the
+		// next stall check (gated by RecoveryCooldown) decides whether to try again.
+	case <-time.After(resetConnectionTimeout):
 		d.log.Errorf("connection recovery: ResetConnection hung (socket lock wedged); exiting for watchdog restart")
 		d.exitForWatchdog(2)
-		return
-	}
-
-	if attempts >= MaxRecoveryAttempts {
-		// Still recovering repeatedly — exit cleanly non-zero so watchdog restarts us.
-		d.log.Errorf("connection recovery: %d attempts without lasting recovery; exiting for watchdog restart", attempts)
-		d.exitForWatchdog(3)
 	}
 }
 

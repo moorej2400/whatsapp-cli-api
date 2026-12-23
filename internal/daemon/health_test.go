@@ -117,6 +117,84 @@ func TestExitForWatchdogHonorsOverride(t *testing.T) {
 	}
 }
 
+func TestIdleHealthyConnectedIsNotAStall(t *testing.T) {
+	d := &Daemon{log: waLog.Noop, startedAt: time.Now(), state: "connected"}
+	d.cacheConnState(true, true)
+	d.mu.Lock()
+	d.lastEventAt = time.Now().Add(-2 * StallNoEventThreshold) // quiet for >10m
+	d.keepaliveFailCount = 0
+	d.mu.Unlock()
+	if reason := d.stallReason(); reason != "" {
+		t.Fatalf("idle healthy connected must not stall, got %q", reason)
+	}
+	before := d.recoveryAttempts
+	d.checkConnectionHealth()
+	d.mu.Lock()
+	after := d.recoveryAttempts
+	d.mu.Unlock()
+	if after != before {
+		t.Fatalf("idle connected must not start recovery (attempts %d → %d)", before, after)
+	}
+}
+
+func TestSustainedKeepAliveTimeoutsAreAStall(t *testing.T) {
+	d := &Daemon{log: waLog.Noop, startedAt: time.Now(), state: "connected"}
+	d.cacheConnState(true, true)
+	d.mu.Lock()
+	d.lastEventAt = time.Now() // recent traffic does not matter
+	d.keepaliveFailCount = KeepAliveStallCount
+	d.firstKeepAliveFail = time.Now().Add(-RecoveryCooldown - time.Second)
+	d.mu.Unlock()
+	if reason := d.stallReason(); reason != "sustained keepalive failures" {
+		t.Fatalf("want keepalive stall, got %q", reason)
+	}
+}
+
+func TestStuckConnectingIsAStall(t *testing.T) {
+	d := &Daemon{log: waLog.Noop, startedAt: time.Now(), state: "connecting"}
+	d.mu.Lock()
+	d.lastEventAt = time.Now().Add(-2 * StallNoEventThreshold)
+	d.mu.Unlock()
+	if reason := d.stallReason(); reason != "stuck in connecting" {
+		t.Fatalf("want stuck connecting, got %q", reason)
+	}
+}
+
+func TestRecoveryAttemptBudgetExitsOnlyAfterMax(t *testing.T) {
+	var exited atomic.Int32
+	d := &Daemon{
+		log:    waLog.Noop,
+		state:  "connected",
+		exitFn: func(code int) { exited.Store(int32(code)) },
+	}
+	// Simulate MaxRecoveryAttempts already used; next attempt must exit without needing a client.
+	d.mu.Lock()
+	d.recoveryAttempts = MaxRecoveryAttempts
+	d.mu.Unlock()
+	d.attemptConnectionRecovery("test")
+	if exited.Load() != 3 {
+		t.Fatalf("expected exit 3 after max attempts exhausted, got %d", exited.Load())
+	}
+
+	// Within budget and no client: increment attempts but do not exit.
+	exited.Store(0)
+	d2 := &Daemon{
+		log:    waLog.Noop,
+		state:  "connected",
+		exitFn: func(code int) { exited.Store(int32(code)) },
+	}
+	d2.attemptConnectionRecovery("test")
+	d2.mu.Lock()
+	attempts := d2.recoveryAttempts
+	d2.mu.Unlock()
+	if attempts != 1 {
+		t.Fatalf("want attempts=1, got %d", attempts)
+	}
+	if exited.Load() != 0 {
+		t.Fatalf("must not exit on attempt 1, got %d", exited.Load())
+	}
+}
+
 func TestWebhookCleanupRemovesExpiredRules(t *testing.T) {
 	db, err := store.Open(filepath.Join(t.TempDir(), "c.db"))
 	if err != nil {

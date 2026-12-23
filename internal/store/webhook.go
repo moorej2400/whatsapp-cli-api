@@ -93,6 +93,9 @@ func (db *DB) TestingSetWebhookActivity(chatJID string, activityUnix int64) erro
 }
 
 func (db *DB) migrateWebhook() error {
+	// Create the table (and expires index) first. Do NOT create the activity index here:
+	// existing PR #1 databases already have webhook_chat_rules without last_activity_at,
+	// and CREATE INDEX on a missing column would fail before ensureWebhookColumns runs.
 	_, err := db.sql.Exec(`
 CREATE TABLE IF NOT EXISTS webhook_chat_rules (
 	chat_jid          TEXT PRIMARY KEY,
@@ -103,12 +106,15 @@ CREATE TABLE IF NOT EXISTS webhook_chat_rules (
 	updated_at        INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_webhook_rules_expires ON webhook_chat_rules(expires_at);
-CREATE INDEX IF NOT EXISTS idx_webhook_rules_activity ON webhook_chat_rules(last_activity_at);
 `)
 	if err != nil {
 		return err
 	}
-	return db.ensureWebhookColumns()
+	if err := db.ensureWebhookColumns(); err != nil {
+		return err
+	}
+	_, err = db.sql.Exec(`CREATE INDEX IF NOT EXISTS idx_webhook_rules_activity ON webhook_chat_rules(last_activity_at)`)
+	return err
 }
 
 // ensureWebhookColumns adds source / last_activity_at on DBs created before those columns existed.
@@ -502,9 +508,9 @@ func (db *DB) CleanupExpiredWebhookRules() (int, error) {
 	return int(n), nil
 }
 
-// CleanupIdleWebhookRules removes priority rules (auto by default; all temporary
-// priority when includeManualTemp is true) whose last_activity_at is older than
-// the configured idle window. Permanent rules are never removed by idle expiry.
+// CleanupIdleWebhookRules removes auto-sourced temporary priority rules whose
+// last_activity_at is older than the configured idle window. Permanent rules
+// and manual rules are never removed by idle expiry.
 // Returns 0 when idle expiry is disabled.
 func (db *DB) CleanupIdleWebhookRules() (int, error) {
 	idle := db.PriorityIdleExpiryDuration()
