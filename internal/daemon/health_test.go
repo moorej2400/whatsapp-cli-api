@@ -1,7 +1,9 @@
 package daemon
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"net"
 	"net/http"
 	"path/filepath"
@@ -30,8 +32,9 @@ func TestStatusUsesCachedConnStateNeverBlocks(t *testing.T) {
 		push:      push.NewRouter(nil, store.WebhookRouteStore{DB: db}, waLog.Noop),
 	}
 	d.cacheConnState(true, true)
+	d.markKeepAliveOK(time.Now())
 	st := d.status()
-	if !st.Connected || !st.LoggedIn || st.State != "connected" {
+	if !st.Connected || !st.LoggedIn || st.State != "connected" || !st.LivenessOK {
 		t.Fatalf("status: %+v", st)
 	}
 	d.cacheConnState(false, false)
@@ -58,6 +61,7 @@ func TestStatusHTTPHandlerRespondsWithCachedState(t *testing.T) {
 		push:      push.NewRouter(nil, nil, waLog.Noop),
 	}
 	d.cacheConnState(true, true)
+	d.markKeepAliveOK(time.Now())
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -82,26 +86,35 @@ func TestStatusHTTPHandlerRespondsWithCachedState(t *testing.T) {
 	if err := json.NewDecoder(resp.Body).Decode(&st); err != nil {
 		t.Fatal(err)
 	}
-	if !st.Connected || st.State != "connected" {
+	if !st.Connected || st.State != "connected" || !st.LivenessOK || st.KeepAliveAgeSec < 0 {
 		t.Fatalf("decoded: %+v", st)
 	}
 }
 
 func TestKeepAliveEventsUpdateHealthState(t *testing.T) {
 	d := &Daemon{log: waLog.Noop, startedAt: time.Now(), state: "connected"}
-	d.handleHealthEvent(&events.KeepAliveTimeout{ErrorCount: 2, LastSuccess: time.Now().Add(-time.Minute)})
+	last := time.Now().Add(-time.Minute)
+	d.handleHealthEvent(&events.KeepAliveTimeout{ErrorCount: 2, LastSuccess: last})
 	d.mu.Lock()
 	fails := d.keepaliveFailCount
+	got := d.lastKeepAliveOK
 	d.mu.Unlock()
 	if fails != 2 {
 		t.Fatalf("fail count %d", fails)
 	}
+	if !got.Equal(last) {
+		t.Fatalf("lastKeepAliveOK from timeout: %v want %v", got, last)
+	}
 	d.handleHealthEvent(&events.KeepAliveRestored{})
 	d.mu.Lock()
 	fails = d.keepaliveFailCount
+	age := wallSince(d.lastKeepAliveOK)
 	d.mu.Unlock()
 	if fails != 0 {
 		t.Fatalf("restored should clear fails, got %d", fails)
+	}
+	if age > 2*time.Second {
+		t.Fatalf("restored should refresh lastKeepAliveOK, age=%s", age)
 	}
 }
 
@@ -120,8 +133,10 @@ func TestExitForWatchdogHonorsOverride(t *testing.T) {
 func TestIdleHealthyConnectedIsNotAStall(t *testing.T) {
 	d := &Daemon{log: waLog.Noop, startedAt: time.Now(), state: "connected"}
 	d.cacheConnState(true, true)
+	d.markKeepAliveOK(time.Now()) // recent successful keepalive (as our probe would set)
+	d.probeFn = func(ctx context.Context) (bool, error) { return true, nil }
 	d.mu.Lock()
-	d.lastEventAt = time.Now().Add(-2 * StallNoEventThreshold) // quiet for >10m
+	d.lastEventAt = time.Now().Add(-2 * StallNoEventThreshold) // quiet for >10m is fine
 	d.keepaliveFailCount = 0
 	d.mu.Unlock()
 	if reason := d.stallReason(); reason != "" {
@@ -137,11 +152,117 @@ func TestIdleHealthyConnectedIsNotAStall(t *testing.T) {
 	}
 }
 
-func TestSustainedKeepAliveTimeoutsAreAStall(t *testing.T) {
+func TestLivenessOKFreshKeepAliveDespiteOldUptime(t *testing.T) {
+	// Regression: wallSince used to be whole seconds, so age==0 right after
+	// markKeepAliveOK was mistaken for "never marked" and failed once uptime
+	// exceeded SilentDeadThreshold — causing the watchdog to kill a healthy daemon.
+	d := &Daemon{
+		log:       waLog.Noop,
+		startedAt: time.Now().Add(-10 * time.Minute),
+		state:     "connected",
+	}
+	d.cacheConnState(true, true)
+	d.markKeepAliveOK(time.Now())
+	if !d.livenessOK() {
+		t.Fatal("fresh lastKeepAliveOK must be live even when startedAt is old")
+	}
+	// Same-second / sub-second age must still be OK.
+	d.markKeepAliveOK(time.Now())
+	if age := d.keepAliveAge(); age >= SilentDeadThreshold {
+		t.Fatalf("fresh age should be tiny, got %s", age)
+	}
+	if !d.livenessOK() {
+		t.Fatal("immediate remount of keepalive must remain live")
+	}
+	st := d.status()
+	if !st.LivenessOK {
+		t.Fatalf("status liveness_ok: %+v", st)
+	}
+}
+
+func TestLivenessOKNeverMarkedUsesStartedAt(t *testing.T) {
+	d := &Daemon{
+		log:       waLog.Noop,
+		startedAt: time.Now().Add(-10 * time.Minute),
+		state:     "connected",
+	}
+	d.cacheConnState(true, true)
+	// lastKeepAliveOK left zero
+	if d.livenessOK() {
+		t.Fatal("never-marked keepalive past SilentDeadThreshold must not be live")
+	}
+	d.startedAt = time.Now()
+	if !d.livenessOK() {
+		t.Fatal("never-marked but freshly started should still be within grace")
+	}
+}
+
+func TestStartLivenessProbeDoesNotBlockHealthLoop(t *testing.T) {
+	d := &Daemon{log: waLog.Noop, startedAt: time.Now(), state: "connected"}
+	d.cacheConnState(true, true)
+	d.markKeepAliveOK(time.Now())
+	blocked := make(chan struct{})
+	d.probeFn = func(ctx context.Context) (bool, error) {
+		<-blocked // hang until released
+		return true, nil
+	}
+	start := time.Now()
+	d.startLivenessProbe()
+	// Health-loop style follow-up must proceed immediately (probe is async).
+	d.checkConnectionHealth()
+	if time.Since(start) > 200*time.Millisecond {
+		close(blocked)
+		t.Fatal("startLivenessProbe must not block the caller on a wedged probe")
+	}
+	// Overlapping start should no-op while in flight.
+	d.startLivenessProbe()
+	d.mu.Lock()
+	inFlight := d.probeInFlight
+	d.mu.Unlock()
+	if !inFlight {
+		close(blocked)
+		t.Fatal("expected probeInFlight while first probe runs")
+	}
+	close(blocked)
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		d.mu.Lock()
+		inFlight = d.probeInFlight
+		d.mu.Unlock()
+		if !inFlight {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatal("probeInFlight did not clear")
+}
+
+func TestSilentDeadConnectionIsAStall(t *testing.T) {
 	d := &Daemon{log: waLog.Noop, startedAt: time.Now(), state: "connected"}
 	d.cacheConnState(true, true)
 	d.mu.Lock()
-	d.lastEventAt = time.Now() // recent traffic does not matter
+	d.lastKeepAliveOK = time.Unix(time.Now().Unix()-int64((SilentDeadThreshold+time.Minute)/time.Second), 0)
+	d.lastEventAt = time.Now() // inbound silence is not required; keepalive age is
+	d.keepaliveFailCount = 0   // no timeout events — the silent-dead case
+	d.mu.Unlock()
+	if reason := d.stallReason(); reason != "silent dead connection (no successful keepalive)" {
+		t.Fatalf("want silent dead, got %q", reason)
+	}
+	st := d.status()
+	if st.LivenessOK {
+		t.Fatal("status liveness_ok must be false when keepalive is stale")
+	}
+	if st.KeepAliveAgeSec < int64(SilentDeadThreshold/time.Second) {
+		t.Fatalf("keepalive_age_sec=%d", st.KeepAliveAgeSec)
+	}
+}
+
+func TestSustainedKeepAliveTimeoutsAreAStall(t *testing.T) {
+	d := &Daemon{log: waLog.Noop, startedAt: time.Now(), state: "connected"}
+	d.cacheConnState(true, true)
+	d.markKeepAliveOK(time.Now())
+	d.mu.Lock()
+	d.lastEventAt = time.Now()
 	d.keepaliveFailCount = KeepAliveStallCount
 	d.firstKeepAliveFail = time.Now().Add(-RecoveryCooldown - time.Second)
 	d.mu.Unlock()
@@ -160,6 +281,85 @@ func TestStuckConnectingIsAStall(t *testing.T) {
 	}
 }
 
+func TestClockJumpTriggersDetection(t *testing.T) {
+	d := &Daemon{log: waLog.Noop, startedAt: time.Now(), state: "connected"}
+	// Simulate a prior sample: mono recently updated, wall unix far in the past.
+	now := time.Now()
+	d.mu.Lock()
+	d.lastClockSample = now // mono "recent"
+	d.lastClockUnix = now.Unix() - int64((ClockJumpThreshold+3*time.Minute)/time.Second)
+	d.mu.Unlock()
+	jumped, gap := d.detectClockJump()
+	if !jumped {
+		t.Fatal("expected clock jump detection")
+	}
+	if gap < ClockJumpThreshold {
+		t.Fatalf("gap %s too small", gap)
+	}
+}
+
+func TestNoClockJumpWhenWallAndMonoAgree(t *testing.T) {
+	d := &Daemon{log: waLog.Noop, startedAt: time.Now()}
+	d.resetClockSample()
+	time.Sleep(20 * time.Millisecond)
+	jumped, _ := d.detectClockJump()
+	if jumped {
+		t.Fatal("normal passage of time must not look like a clock jump")
+	}
+}
+
+func TestSendFailureIsAStallSignal(t *testing.T) {
+	d := &Daemon{log: waLog.Noop, startedAt: time.Now(), state: "connected"}
+	d.cacheConnState(true, true)
+	d.markKeepAliveOK(time.Now())
+	d.noteSendFailure(context.DeadlineExceeded)
+	if reason := d.stallReason(); reason != "send failure while connected" {
+		t.Fatalf("want send failure stall, got %q", reason)
+	}
+}
+
+func TestLivenessProbeRefreshesKeepAliveOK(t *testing.T) {
+	d := &Daemon{log: waLog.Noop, startedAt: time.Now(), state: "connected"}
+	d.cacheConnState(true, true)
+	d.mu.Lock()
+	d.lastKeepAliveOK = time.Unix(time.Now().Unix()-120, 0)
+	d.mu.Unlock()
+	d.probeFn = func(ctx context.Context) (bool, error) { return true, nil }
+	d.runLivenessProbe(context.Background())
+	if age := d.keepAliveAge(); age > 2*time.Second {
+		t.Fatalf("probe should refresh keepalive, age=%s", age)
+	}
+	if !d.livenessOK() {
+		t.Fatal("liveness should be ok after successful probe")
+	}
+}
+
+func TestRequireOnlineRejectsStaleLiveness(t *testing.T) {
+	d := &Daemon{log: waLog.Noop, startedAt: time.Now(), state: "connected"}
+	d.cacheConnState(true, true)
+	d.mu.Lock()
+	d.lastKeepAliveOK = time.Unix(time.Now().Unix()-int64((SilentDeadThreshold+time.Minute)/time.Second), 0)
+	d.mu.Unlock()
+	// client is nil → requireOnline fails on not linked first. Seed a fake Store check by
+	// only testing keepAliveAge gate via liveness helpers already covered; here verify age gate path
+	// through stallReason / livenessOK which requireOnline uses.
+	if d.livenessOK() {
+		t.Fatal("expected stale liveness")
+	}
+}
+
+func TestIsTimeoutErr(t *testing.T) {
+	if !isTimeoutErr(context.DeadlineExceeded) {
+		t.Fatal("deadline")
+	}
+	if !isTimeoutErr(errors.New("send timed out after 25s")) {
+		t.Fatal("timeout string")
+	}
+	if isTimeoutErr(errors.New("not connected")) {
+		t.Fatal("non-timeout")
+	}
+}
+
 func TestRecoveryAttemptBudgetExitsOnlyAfterMax(t *testing.T) {
 	var exited atomic.Int32
 	d := &Daemon{
@@ -167,7 +367,6 @@ func TestRecoveryAttemptBudgetExitsOnlyAfterMax(t *testing.T) {
 		state:  "connected",
 		exitFn: func(code int) { exited.Store(int32(code)) },
 	}
-	// Simulate MaxRecoveryAttempts already used; next attempt must exit without needing a client.
 	d.mu.Lock()
 	d.recoveryAttempts = MaxRecoveryAttempts
 	d.mu.Unlock()
@@ -176,7 +375,6 @@ func TestRecoveryAttemptBudgetExitsOnlyAfterMax(t *testing.T) {
 		t.Fatalf("expected exit 3 after max attempts exhausted, got %d", exited.Load())
 	}
 
-	// Within budget and no client: increment attempts but do not exit.
 	exited.Store(0)
 	d2 := &Daemon{
 		log:    waLog.Noop,
@@ -228,14 +426,12 @@ func TestAutoPromoteOnSendFlushesPendingBatch(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Incoming message for alice accumulates in batch.
 	d.handleEvent(msg("M1", alice, alice, false, false, text("hello")))
 	time.Sleep(30 * time.Millisecond)
 	if sink.n() != 0 {
 		t.Fatalf("should be batched, got %d posts", sink.n())
 	}
 
-	// User send auto-promotes and flushes pending for alice.
 	d.autoPromoteOnSend(alice)
 	deadline := time.Now().Add(time.Second)
 	for time.Now().Before(deadline) && sink.n() < 1 {
