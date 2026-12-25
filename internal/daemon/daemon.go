@@ -64,6 +64,7 @@ type Daemon struct {
 	firstKeepAliveFail time.Time
 	lastKeepAliveOK    time.Time // last successful keepalive (probe or whatsmeow signal)
 	lastProbeAt        time.Time
+	probeInFlight      bool // true while an async liveness probe goroutine is running
 	lastClockSample    time.Time // for wall-vs-mono jump detection
 	lastClockUnix      int64
 	sendFailCount      int

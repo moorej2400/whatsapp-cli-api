@@ -111,17 +111,18 @@ func (d *Daemon) handleHealthEvent(rawEvt any) {
 	}
 }
 
-// wallSince returns an approximate wall-clock duration since t (Unix-second based).
-// Unlike time.Since, this reflects VM suspend/resume jumps immediately.
+// wallSince returns wall-clock duration since t (UnixNano-based, sub-second precision).
+// Unlike time.Since, this reflects VM suspend/resume jumps immediately because it
+// ignores the monotonic clock component.
 func wallSince(t time.Time) time.Duration {
 	if t.IsZero() {
 		return 0
 	}
-	sec := time.Now().Unix() - t.Unix()
-	if sec < 0 {
+	ns := time.Now().UnixNano() - t.UnixNano()
+	if ns < 0 {
 		return 0
 	}
-	return time.Duration(sec) * time.Second
+	return time.Duration(ns)
 }
 
 // startBackgroundLoops launches webhook cleanup and connection health monitors.
@@ -175,7 +176,9 @@ func (d *Daemon) healthMonitorLoop(ctx context.Context) {
 				d.attemptConnectionRecovery("clock jump")
 				continue
 			}
-			d.runLivenessProbe(ctx)
+			// Probe asynchronously so a wedged socket lock cannot pause this loop
+			// (clock-jump checks and stall recovery must keep ticking).
+			d.startLivenessProbe()
 			d.checkConnectionHealth()
 		}
 	}
@@ -214,6 +217,29 @@ func (d *Daemon) detectClockJump() (bool, time.Duration) {
 	return false, 0
 }
 
+// startLivenessProbe kicks off a bounded keepalive probe in a goroutine so the
+// health monitor loop never blocks on whatsmeow's socket lock.
+func (d *Daemon) startLivenessProbe() {
+	d.mu.Lock()
+	state := d.state
+	if d.probeInFlight || state != "connected" || !d.connectedCached.Load() {
+		d.mu.Unlock()
+		return
+	}
+	d.probeInFlight = true
+	d.mu.Unlock()
+
+	go func() {
+		defer func() {
+			d.mu.Lock()
+			d.probeInFlight = false
+			d.mu.Unlock()
+		}()
+		d.runLivenessProbe(context.Background())
+	}()
+}
+
+// runLivenessProbe performs one keepalive probe (synchronous; used by startLivenessProbe and tests).
 func (d *Daemon) runLivenessProbe(parent context.Context) {
 	d.mu.Lock()
 	state := d.state
@@ -268,16 +294,18 @@ func (d *Daemon) keepAliveAge() time.Duration {
 func (d *Daemon) livenessOK() bool {
 	d.mu.Lock()
 	state := d.state
+	lastKA := d.lastKeepAliveOK
+	started := d.startedAt
 	d.mu.Unlock()
 	if state != "connected" {
 		return true // not expected to be live-keepalive yet
 	}
-	age := d.keepAliveAge()
-	if age == 0 {
-		// Connected but never marked — treat as not-ok once past threshold from startedAt.
-		return wallSince(d.startedAt) < SilentDeadThreshold
+	// "Never marked" must use IsZero — wallSince truncates / can be 0 for a fresh mark
+	// within the same second (or sub-second), which must NOT look like never-marked.
+	if lastKA.IsZero() {
+		return wallSince(started) < SilentDeadThreshold
 	}
-	return age < SilentDeadThreshold
+	return wallSince(lastKA) < SilentDeadThreshold
 }
 
 // stallReason returns a non-empty reason when the connection looks wedged.

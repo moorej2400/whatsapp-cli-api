@@ -152,6 +152,91 @@ func TestIdleHealthyConnectedIsNotAStall(t *testing.T) {
 	}
 }
 
+func TestLivenessOKFreshKeepAliveDespiteOldUptime(t *testing.T) {
+	// Regression: wallSince used to be whole seconds, so age==0 right after
+	// markKeepAliveOK was mistaken for "never marked" and failed once uptime
+	// exceeded SilentDeadThreshold — causing the watchdog to kill a healthy daemon.
+	d := &Daemon{
+		log:       waLog.Noop,
+		startedAt: time.Now().Add(-10 * time.Minute),
+		state:     "connected",
+	}
+	d.cacheConnState(true, true)
+	d.markKeepAliveOK(time.Now())
+	if !d.livenessOK() {
+		t.Fatal("fresh lastKeepAliveOK must be live even when startedAt is old")
+	}
+	// Same-second / sub-second age must still be OK.
+	d.markKeepAliveOK(time.Now())
+	if age := d.keepAliveAge(); age >= SilentDeadThreshold {
+		t.Fatalf("fresh age should be tiny, got %s", age)
+	}
+	if !d.livenessOK() {
+		t.Fatal("immediate remount of keepalive must remain live")
+	}
+	st := d.status()
+	if !st.LivenessOK {
+		t.Fatalf("status liveness_ok: %+v", st)
+	}
+}
+
+func TestLivenessOKNeverMarkedUsesStartedAt(t *testing.T) {
+	d := &Daemon{
+		log:       waLog.Noop,
+		startedAt: time.Now().Add(-10 * time.Minute),
+		state:     "connected",
+	}
+	d.cacheConnState(true, true)
+	// lastKeepAliveOK left zero
+	if d.livenessOK() {
+		t.Fatal("never-marked keepalive past SilentDeadThreshold must not be live")
+	}
+	d.startedAt = time.Now()
+	if !d.livenessOK() {
+		t.Fatal("never-marked but freshly started should still be within grace")
+	}
+}
+
+func TestStartLivenessProbeDoesNotBlockHealthLoop(t *testing.T) {
+	d := &Daemon{log: waLog.Noop, startedAt: time.Now(), state: "connected"}
+	d.cacheConnState(true, true)
+	d.markKeepAliveOK(time.Now())
+	blocked := make(chan struct{})
+	d.probeFn = func(ctx context.Context) (bool, error) {
+		<-blocked // hang until released
+		return true, nil
+	}
+	start := time.Now()
+	d.startLivenessProbe()
+	// Health-loop style follow-up must proceed immediately (probe is async).
+	d.checkConnectionHealth()
+	if time.Since(start) > 200*time.Millisecond {
+		close(blocked)
+		t.Fatal("startLivenessProbe must not block the caller on a wedged probe")
+	}
+	// Overlapping start should no-op while in flight.
+	d.startLivenessProbe()
+	d.mu.Lock()
+	inFlight := d.probeInFlight
+	d.mu.Unlock()
+	if !inFlight {
+		close(blocked)
+		t.Fatal("expected probeInFlight while first probe runs")
+	}
+	close(blocked)
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		d.mu.Lock()
+		inFlight = d.probeInFlight
+		d.mu.Unlock()
+		if !inFlight {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatal("probeInFlight did not clear")
+}
+
 func TestSilentDeadConnectionIsAStall(t *testing.T) {
 	d := &Daemon{log: waLog.Noop, startedAt: time.Now(), state: "connected"}
 	d.cacheConnState(true, true)

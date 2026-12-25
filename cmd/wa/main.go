@@ -256,6 +256,8 @@ func cmdStatus(o opts) {
 		if acct != "" {
 			fmt.Printf("account: %s\n", acct)
 		}
+		fmt.Printf("liveness: ok=%v keepalive_age=%ds (last %s) last_event=%s\n",
+			st.LivenessOK, st.KeepAliveAgeSec, orDash(st.LastKeepAliveOK), orDash(st.LastEventAt))
 		if st.Pairing {
 			fmt.Printf("pairing: QR #%d at %s (updated %s, gives up %s)\n", st.QRCount, orDash(st.QRPath), orDash(st.QRUpdated), st.PairDeadline)
 		}
