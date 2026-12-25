@@ -1,22 +1,26 @@
-# secrets / data - never commit
+# secrets / data — never commit (PUBLIC repo)
 *.db
-*.db-shm
-*.db-wal
+*.db-*
 *.sqlite
 *.sqlite3
-session*
 *.log
-*.log.1
+*.log.*
 .env
+*.env
 .env.*
 !.env.example
-media/
-*.png
+push.env
+session*
+*.session
 *.key
 *.pem
 *.pid
 *.sock
+*.png
+media/
 bin/
 push-targets*.json
 config.local.json
-push.env
+daemon.log
+wa.db
+session.db
