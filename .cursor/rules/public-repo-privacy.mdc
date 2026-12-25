@@ -1,0 +1,28 @@
+---
+description: PUBLIC repository privacy — never commit secrets, personal WhatsApp data, or machine-specific paths
+alwaysApply: true
+---
+
+# PUBLIC REPOSITORY: privacy rules
+
+This repository is **PUBLIC**. Every commit and PR is world-readable forever.
+
+## Never commit or paste into commits / PR text
+
+- Secrets, API tokens, webhook URLs/secrets/signing keys, or custom deployment signature headers
+- `.env` / `push.env` contents (only `.env.example` placeholders)
+- Real phone numbers, WhatsApp JIDs/LIDs, contact or group names
+- Message content, media, `wa.db` / any database, logs (`daemon.log`), session/device keys
+- Machine-specific absolute paths or private install/deploy customizations
+
+## Use only fake placeholders
+
+Examples: `15551234567@s.whatsapp.net`, `https://example.com/webhook`, `/home/YOUR_USER/...`
+
+## Before every commit and PR
+
+1. Run `gitleaks protect --staged` and/or `gitleaks detect`
+2. Manually review the diff for personal data
+3. Remove anything private before committing — do not rewrite history later unless an owner directs a purge
+
+Full rules and project build/test conventions: see `AGENTS.md` at the repo root.
