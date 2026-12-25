@@ -512,7 +512,8 @@ func cmdSend(o opts) {
 		return
 	}
 	var r map[string]any
-	must(daemonCall("/send", req, &r, 2*time.Minute, true))
+	// Bound well above daemon SendTimeout (25s) so the CLI surfaces the daemon's clear error.
+	must(daemonCall("/send", req, &r, 35*time.Second, true))
 	out(o, r, fmt.Sprintf("sent #%v to %s <%s>", r["id"], c.Name, c.JID))
 }
 

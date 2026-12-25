@@ -62,9 +62,16 @@ type Daemon struct {
 	// Stall / keepalive recovery state.
 	keepaliveFailCount int
 	firstKeepAliveFail time.Time
+	lastKeepAliveOK    time.Time // last successful keepalive (probe or whatsmeow signal)
+	lastProbeAt        time.Time
+	lastClockSample    time.Time // for wall-vs-mono jump detection
+	lastClockUnix      int64
+	sendFailCount      int
+	lastSendFailAt     time.Time
 	lastRecoveryAt     time.Time
 	recoveryAttempts   int
-	exitFn             func(int) // tests override; default os.Exit
+	exitFn             func(int)       // tests override; default os.Exit
+	probeFn            keepAliveProber // tests override; default DangerousInternals.SendKeepAlive
 
 	push *push.Router // optional real-time webhook push (routes via SQLite; underlying pusher may be nil)
 }
@@ -351,8 +358,11 @@ func (d *Daemon) handleEvent(rawEvt any) {
 	switch evt := rawEvt.(type) {
 	case *events.Connected:
 		d.cacheConnState(true, true)
+		d.markKeepAliveOK(time.Now())
+		d.resetClockSample()
 		d.mu.Lock()
 		d.recoveryAttempts = 0
+		d.sendFailCount = 0
 		d.mu.Unlock()
 		d.setState("connected", "")
 		d.log.Infof("Connected")
@@ -751,6 +761,10 @@ type StatusResp struct {
 	HistoryChunks    int    `json:"history_chunks"`
 	HistoryMessages  int    `json:"history_messages"`
 	LastHistorySync  string `json:"last_history_sync,omitempty"`
+	LastKeepAliveOK  string `json:"last_keepalive_ok,omitempty"`
+	KeepAliveAgeSec  int64  `json:"keepalive_age_sec"`
+	LastEventAt      string `json:"last_event_at,omitempty"`
+	LivenessOK       bool   `json:"liveness_ok"`
 }
 
 func (d *Daemon) status() StatusResp {
@@ -775,9 +789,19 @@ func (d *Daemon) status() StatusResp {
 	qrUpdated := d.qrUpdatedAt
 	pairDeadline := d.pairDeadline
 	lastHist := d.lastHistSync
+	lastKA := d.lastKeepAliveOK
+	lastEvt := d.lastEventAt
 	d.mu.Unlock()
 
 	loc := config.DisplayLocation()
+	if !lastKA.IsZero() {
+		r.LastKeepAliveOK = lastKA.In(loc).Format("2006-01-02 15:04:05 MST")
+		r.KeepAliveAgeSec = int64(wallSince(lastKA) / time.Second)
+	}
+	if !lastEvt.IsZero() {
+		r.LastEventAt = lastEvt.In(loc).Format("2006-01-02 15:04:05 MST")
+	}
+	r.LivenessOK = d.livenessOK()
 	if cli != nil && cli.Store != nil && cli.Store.ID != nil {
 		r.Linked = true
 		r.Account = cli.Store.ID.ToNonAD().String()
@@ -841,9 +865,12 @@ func (d *Daemon) requireOnline() (*whatsmeow.Client, error) {
 		return nil, errors.New("not linked; run `wa link`")
 	}
 	// Prefer cached flags so a wedged socketLock does not hang send/media RPCs forever.
-	// Fall back to a bounded live check only when cache says connected.
 	if !d.connectedCached.Load() || !d.loggedInCached.Load() {
 		return nil, errors.New("not connected to WhatsApp right now; check `wa status`")
+	}
+	if age := d.keepAliveAge(); age >= SilentDeadThreshold {
+		go d.checkConnectionHealth()
+		return nil, fmt.Errorf("connection liveness stale (%s since last keepalive); recovering — retry shortly", age.Round(time.Second))
 	}
 	return cli, nil
 }
@@ -996,10 +1023,17 @@ func (d *Daemon) hSend(w http.ResponseWriter, r *http.Request) {
 	} else {
 		msg = &waE2E.Message{Conversation: proto.String(req.Text)}
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 90*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), SendTimeout)
 	defer cancel()
 	resp, err := cli.SendMessage(ctx, to, msg)
 	if err != nil {
+		if isTimeoutErr(err) {
+			err = fmt.Errorf("send timed out after %s (connection may be stalled): %w", SendTimeout, err)
+			d.noteSendFailure(err)
+		} else if strings.Contains(strings.ToLower(err.Error()), "websocket") ||
+			strings.Contains(strings.ToLower(err.Error()), "not connected") {
+			d.noteSendFailure(err)
+		}
 		writeErr(w, 502, err)
 		return
 	}
@@ -1043,17 +1077,25 @@ func (d *Daemon) hSendFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	kind, mimeType := ClassifyFile(req.Path, data)
-	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Minute)
+	ctx, cancel := context.WithTimeout(r.Context(), SendFileTimeout)
 	defer cancel()
 	mt := map[string]whatsmeow.MediaType{"image": whatsmeow.MediaImage, "video": whatsmeow.MediaVideo, "audio": whatsmeow.MediaAudio, "document": whatsmeow.MediaDocument}[kind]
 	up, err := cli.Upload(ctx, data, mt)
 	if err != nil {
+		if isTimeoutErr(err) {
+			err = fmt.Errorf("upload timed out after %s (connection may be stalled): %w", SendFileTimeout, err)
+			d.noteSendFailure(err)
+		}
 		writeErr(w, 502, fmt.Errorf("upload: %w", err))
 		return
 	}
 	msg := BuildMediaMessage(kind, mimeType, filepath.Base(req.Path), req.Caption, up, uint64(len(data)), ci)
 	resp, err := cli.SendMessage(ctx, to, msg)
 	if err != nil {
+		if isTimeoutErr(err) {
+			err = fmt.Errorf("send-file timed out after %s (connection may be stalled): %w", SendFileTimeout, err)
+			d.noteSendFailure(err)
+		}
 		writeErr(w, 502, err)
 		return
 	}

@@ -77,11 +77,19 @@ Never commit or share the QR image, `session.db`, or `wa.db` — they grant acce
 ### Keeping the daemon alive
 
 `scripts/watchdog.sh` (flock single-instance) runs `wa daemon run` and restarts it on crash with backoff (2s→60s).
-It also probes `/status` over the unix socket every ~30s (after a startup grace); consecutive failures mean a
-live-but-wedged daemon is SIGTERM'd (then SIGKILL) so it can restart. Override with `WA_WATCHDOG_HEALTH_*` /
-`WA_WATCHDOG_STARTUP_GRACE`. The daemon itself monitors keepalive stalls and forces reconnect (or exits non-zero
-for the watchdog) when the websocket locks up. `wa status` distinguishes **UNRESPONSIVE** (process alive, socket
-timed out) from **NOT RUNNING**.
+It probes `/status` every ~30s (after a startup grace) and treats consecutive failures — including HTTP 200 with
+**stale keepalive age** / `liveness_ok=false` while `state=connected` — as a live-but-wedged daemon, then
+SIGTERM/SIGKILL. Override with `WA_WATCHDOG_HEALTH_*`, `WA_WATCHDOG_STARTUP_GRACE`, `WA_WATCHDOG_MAX_KEEPALIVE_AGE`
+(default 180s).
+
+The daemon also:
+* actively probes WhatsApp keepalive every health tick and tracks `last_keepalive_ok` / `keepalive_age_sec` on `/status`;
+* treats a silent-dead connection (connected but no successful keepalive for ~3m) as a stall even when no timeout events arrive;
+* detects wall-clock jumps (e.g. VM suspend/resume) and resets the connection;
+* bounds `wa send` (~25s) and counts send timeouts as a health signal that triggers recovery;
+* exits non-zero if in-process recovery stays wedged so the watchdog can restart it.
+
+`wa status` distinguishes **UNRESPONSIVE** (process alive, socket timed out) from **NOT RUNNING**, and surfaces liveness fields.
 `scripts/ensure-daemon.sh` starts the watchdog if it is not running; call it from `~/.profile`/`~/.bashrc` or a cron/systemd unit.
 `wa daemon stop` stops both. Any command that needs the daemon will auto-start it.
 
