@@ -252,12 +252,20 @@ func cmdStatus(o opts) {
 		if st.PushName != "" {
 			acct += " (" + st.PushName + ")"
 		}
-		fmt.Printf("daemon: pid %d up %s | state %s | linked=%v connected=%v logged_in=%v\n", st.PID, st.Uptime, st.State, st.Linked, st.Connected, st.LoggedIn)
+		uptimeStr := st.Uptime
+		if st.HostSuspendCount > 0 && st.WallUptime != "" && st.WallUptime != st.Uptime {
+			uptimeStr = fmt.Sprintf("%s (wall %s)", st.Uptime, st.WallUptime)
+		}
+		fmt.Printf("daemon: pid %d up %s | state %s | linked=%v connected=%v logged_in=%v\n", st.PID, uptimeStr, st.State, st.Linked, st.Connected, st.LoggedIn)
 		if acct != "" {
 			fmt.Printf("account: %s\n", acct)
 		}
 		fmt.Printf("liveness: ok=%v keepalive_age=%ds (last %s) last_event=%s\n",
 			st.LivenessOK, st.KeepAliveAgeSec, orDash(st.LastKeepAliveOK), orDash(st.LastEventAt))
+		if st.HostSuspendCount > 0 {
+			fmt.Printf("host suspend: %d detected (last %s, gap %s) — host/VM pause, not a daemon stall\n",
+				st.HostSuspendCount, orDash(st.LastHostSuspendAt), orDash(st.LastHostSuspendGap))
+		}
 		if st.Pairing {
 			fmt.Printf("pairing: QR #%d at %s (updated %s, gives up %s)\n", st.QRCount, orDash(st.QRPath), orDash(st.QRUpdated), st.PairDeadline)
 		}

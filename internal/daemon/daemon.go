@@ -67,6 +67,9 @@ type Daemon struct {
 	probeInFlight      bool // true while an async liveness probe goroutine is running
 	lastClockSample    time.Time // for wall-vs-mono jump detection
 	lastClockUnix      int64
+	hostSuspendCount   int
+	lastHostSuspendAt  time.Time
+	lastHostSuspendGap time.Duration
 	sendFailCount      int
 	lastSendFailAt     time.Time
 	lastRecoveryAt     time.Time
@@ -753,6 +756,7 @@ type StatusResp struct {
 	PushName         string `json:"push_name,omitempty"`
 	PID              int    `json:"pid"`
 	Uptime           string `json:"uptime"`
+	WallUptime       string `json:"wall_uptime,omitempty"`
 	LastError        string `json:"last_error,omitempty"`
 	Pairing          bool   `json:"pairing"`
 	QRPath           string `json:"qr_path,omitempty"`
@@ -765,7 +769,11 @@ type StatusResp struct {
 	LastKeepAliveOK  string `json:"last_keepalive_ok,omitempty"`
 	KeepAliveAgeSec  int64  `json:"keepalive_age_sec"`
 	LastEventAt      string `json:"last_event_at,omitempty"`
-	LivenessOK       bool   `json:"liveness_ok"`
+	LivenessOK            bool   `json:"liveness_ok"`
+	HostSuspendCount      int    `json:"host_suspend_count,omitempty"`
+	LastHostSuspendAt     string `json:"last_host_suspend_at,omitempty"`
+	LastHostSuspendGap    string `json:"last_host_suspend_gap,omitempty"`
+	LastHostSuspendGapSec int64  `json:"last_host_suspend_gap_sec,omitempty"`
 }
 
 func (d *Daemon) status() StatusResp {
@@ -790,11 +798,28 @@ func (d *Daemon) status() StatusResp {
 	qrUpdated := d.qrUpdatedAt
 	pairDeadline := d.pairDeadline
 	lastHist := d.lastHistSync
+	startedAt := d.startedAt
 	lastKA := d.lastKeepAliveOK
 	lastEvt := d.lastEventAt
+	suspendCount := d.hostSuspendCount
+	lastSuspendAt := d.lastHostSuspendAt
+	lastSuspendGap := d.lastHostSuspendGap
 	d.mu.Unlock()
 
 	loc := config.DisplayLocation()
+	if !startedAt.IsZero() {
+		r.WallUptime = wallSince(startedAt).Round(time.Second).String()
+	}
+	if suspendCount > 0 {
+		r.HostSuspendCount = suspendCount
+		if !lastSuspendAt.IsZero() {
+			r.LastHostSuspendAt = lastSuspendAt.In(loc).Format("2006-01-02 15:04:05 MST")
+		}
+		if lastSuspendGap > 0 {
+			r.LastHostSuspendGap = lastSuspendGap.Round(time.Second).String()
+			r.LastHostSuspendGapSec = int64(lastSuspendGap / time.Second)
+		}
+	}
 	if !lastKA.IsZero() {
 		r.LastKeepAliveOK = lastKA.In(loc).Format("2006-01-02 15:04:05 MST")
 		r.KeepAliveAgeSec = int64(wallSince(lastKA) / time.Second)

@@ -457,3 +457,76 @@ func TestAutoPromoteOnSendFlushesPendingBatch(t *testing.T) {
 	}
 	p.Close()
 }
+
+func TestHostSuspendRecordedSeparatelyFromStalls(t *testing.T) {
+	d := &Daemon{
+		log:       waLog.Noop,
+		startedAt: time.Unix(time.Now().Unix()-3600, 0),
+		state:     "connected",
+	}
+	d.cacheConnState(true, true)
+	d.markKeepAliveOK(time.Now())
+
+	// Simulate a forward 10m host/VM suspend.
+	d.handleClockJump(10 * time.Minute)
+
+	st := d.status()
+	if st.HostSuspendCount != 1 {
+		t.Fatalf("host_suspend_count=%d, want 1", st.HostSuspendCount)
+	}
+	if st.LastHostSuspendAt == "" {
+		t.Fatal("expected last_host_suspend_at to be set")
+	}
+	if st.LastHostSuspendGap != "10m0s" || st.LastHostSuspendGapSec != 600 {
+		t.Fatalf("unexpected suspend gap: %q (%ds)", st.LastHostSuspendGap, st.LastHostSuspendGapSec)
+	}
+	if st.WallUptime == "" {
+		t.Fatal("expected wall_uptime to be populated")
+	}
+	if st.LastError != "" {
+		t.Fatalf("host suspend must not pollute last_error, got %q", st.LastError)
+	}
+	d.mu.Lock()
+	attempts := d.recoveryAttempts
+	d.mu.Unlock()
+	if attempts != 0 {
+		t.Fatalf("host suspend must not consume stall recoveryAttempts, got %d", attempts)
+	}
+}
+
+func TestBackwardClockStepNotCountedAsHostSuspend(t *testing.T) {
+	d := &Daemon{
+		log:       waLog.Noop,
+		startedAt: time.Now(),
+		state:     "connected",
+	}
+	d.handleClockJump(-2 * time.Minute)
+	st := d.status()
+	if st.HostSuspendCount != 0 {
+		t.Fatalf("backward clock step must not increment host_suspend_count, got %d", st.HostSuspendCount)
+	}
+}
+
+func TestClockJumpShortSuspendDetected(t *testing.T) {
+	d := &Daemon{log: waLog.Noop, startedAt: time.Now(), state: "connected"}
+	now := time.Now()
+	// 45s forward jump exceeds 30s ClockJumpThreshold.
+	d.mu.Lock()
+	d.lastClockSample = now
+	d.lastClockUnix = now.Unix() - 45
+	d.mu.Unlock()
+	jumped, gap := d.detectClockJump()
+	if !jumped || gap < 30*time.Second {
+		t.Fatalf("expected 45s suspend to trigger clock jump, jumped=%v gap=%s", jumped, gap)
+	}
+	// 10s jitter must not trigger.
+	now = time.Now()
+	d.mu.Lock()
+	d.lastClockSample = now
+	d.lastClockUnix = now.Unix() - 10
+	d.mu.Unlock()
+	jumped, _ = d.detectClockJump()
+	if jumped {
+		t.Fatal("10s delta must not trigger clock jump")
+	}
+}
