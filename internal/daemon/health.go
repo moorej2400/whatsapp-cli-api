@@ -15,6 +15,9 @@ var (
 	// HealthCheckInterval is how often the daemon inspects connection health
 	// and runs an active keepalive probe.
 	HealthCheckInterval = 30 * time.Second
+	// ClockCheckInterval is how often the daemon compares wall vs monotonic clock
+	// so host/VM suspend-resume is detected within seconds of waking.
+	ClockCheckInterval = 5 * time.Second
 	// StallNoEventThreshold: while stuck in connecting/disconnected, no progress
 	// for this long → stall.
 	StallNoEventThreshold = 10 * time.Minute
@@ -25,8 +28,8 @@ var (
 	// Must be well above the normal 20–30s keepalive interval + one missed probe.
 	SilentDeadThreshold = 3 * time.Minute
 	// ClockJumpThreshold: wall-clock advance beyond monotonic advance by this much
-	// (typical after VM suspend/resume) → proactive reconnect.
-	ClockJumpThreshold = 2 * time.Minute
+	// (typical after host/VM suspend-resume) → proactive reconnect.
+	ClockJumpThreshold = 30 * time.Second
 	// RecoveryCooldown: minimum gap between recovery attempts.
 	RecoveryCooldown = 2 * time.Minute
 	// MaxRecoveryAttempts before exiting non-zero so the watchdog restarts the process.
@@ -164,16 +167,21 @@ func (d *Daemon) runWebhookCleanup(reason string) {
 
 func (d *Daemon) healthMonitorLoop(ctx context.Context) {
 	d.resetClockSample()
-	t := time.NewTicker(HealthCheckInterval)
-	defer t.Stop()
+	clockTick := time.NewTicker(ClockCheckInterval)
+	defer clockTick.Stop()
+	healthTick := time.NewTicker(HealthCheckInterval)
+	defer healthTick.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-t.C:
+		case <-clockTick.C:
 			if jumped, gap := d.detectClockJump(); jumped {
-				d.log.Warnf("wall-clock jump detected (gap≈%s); resetting connection", gap.Round(time.Second))
-				d.attemptConnectionRecovery("clock jump")
+				d.handleClockJump(gap)
+			}
+		case <-healthTick.C:
+			if jumped, gap := d.detectClockJump(); jumped {
+				d.handleClockJump(gap)
 				continue
 			}
 			// Probe asynchronously so a wedged socket lock cannot pause this loop
@@ -182,6 +190,39 @@ func (d *Daemon) healthMonitorLoop(ctx context.Context) {
 			d.checkConnectionHealth()
 		}
 	}
+}
+
+func (d *Daemon) recordHostSuspend(at time.Time, gap time.Duration) {
+	if at.IsZero() {
+		at = time.Now()
+	}
+	d.mu.Lock()
+	d.hostSuspendCount++
+	d.lastHostSuspendAt = at
+	d.lastHostSuspendGap = gap
+	d.mu.Unlock()
+}
+
+// handleClockJump distinguishes a forward host/VM suspend-resume from a backward
+// clock step and resets the WhatsApp socket without misclassifying a host pause
+// as a daemon connection stall.
+func (d *Daemon) handleClockJump(gap time.Duration) {
+	reason := "host suspend"
+	if gap > 0 {
+		d.recordHostSuspend(time.Now(), gap)
+		d.log.Warnf("host suspend/resume detected (wall-clock jump gap≈%s; host/VM was paused, not a daemon stall); resetting connection", gap.Round(time.Second))
+	} else {
+		reason = "backward clock step"
+		d.log.Warnf("wall-clock stepped backward (delta≈%s); resetting connection", gap.Round(time.Second))
+	}
+
+	d.mu.Lock()
+	state := d.state
+	d.mu.Unlock()
+	if state == "not_linked" || state == "pairing" || state == "logged_out" {
+		return
+	}
+	d.resetConnection(reason, false, "")
 }
 
 func (d *Daemon) resetClockSample() {
@@ -368,18 +409,25 @@ func (d *Daemon) checkConnectionHealth() {
 }
 
 func (d *Daemon) attemptConnectionRecovery(reason string) {
-	d.mu.Lock()
-	// Prior attempts already used up the budget without a lasting Connected restore.
-	if d.recoveryAttempts >= MaxRecoveryAttempts {
+	d.resetConnection(reason, true, "stall recovery: "+reason)
+}
+
+func (d *Daemon) resetConnection(reason string, countAttempt bool, stateErr string) {
+	var attempts int
+	if countAttempt {
+		d.mu.Lock()
+		// Prior attempts already used up the budget without a lasting Connected restore.
+		if d.recoveryAttempts >= MaxRecoveryAttempts {
+			d.mu.Unlock()
+			d.log.Errorf("connection recovery: %d attempts without lasting recovery; exiting for watchdog restart", d.recoveryAttempts)
+			d.exitForWatchdog(3)
+			return
+		}
+		d.lastRecoveryAt = time.Now()
+		d.recoveryAttempts++
+		attempts = d.recoveryAttempts
 		d.mu.Unlock()
-		d.log.Errorf("connection recovery: %d attempts without lasting recovery; exiting for watchdog restart", d.recoveryAttempts)
-		d.exitForWatchdog(3)
-		return
 	}
-	d.lastRecoveryAt = time.Now()
-	d.recoveryAttempts++
-	attempts := d.recoveryAttempts
-	d.mu.Unlock()
 
 	cli := d.client()
 	if cli == nil {
@@ -401,8 +449,12 @@ func (d *Daemon) attemptConnectionRecovery(reason string) {
 	for {
 		select {
 		case <-done:
-			d.log.Infof("connection recovery: ResetConnection completed (attempt %d, %s); waiting for reconnect", attempts, reason)
-			d.setState("connecting", "stall recovery: "+reason)
+			if countAttempt {
+				d.log.Infof("connection recovery: ResetConnection completed (attempt %d, %s); waiting for reconnect", attempts, reason)
+			} else {
+				d.log.Infof("host suspend recovery: ResetConnection completed (%s); waiting for reconnect", reason)
+			}
+			d.setState("connecting", stateErr)
 			d.cacheConnState(false, d.loggedInCached.Load())
 			d.mu.Lock()
 			d.keepaliveFailCount = 0

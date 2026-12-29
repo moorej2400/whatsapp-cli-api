@@ -85,13 +85,21 @@ SIGTERM/SIGKILL. Override with `WA_WATCHDOG_HEALTH_*`, `WA_WATCHDOG_STARTUP_GRAC
 The daemon also:
 * actively probes WhatsApp keepalive every health tick and tracks `last_keepalive_ok` / `keepalive_age_sec` on `/status`;
 * treats a silent-dead connection (connected but no successful keepalive for ~3m) as a stall even when no timeout events arrive;
-* detects wall-clock jumps (e.g. VM suspend/resume) and resets the connection;
+* detects wall-clock jumps (e.g. host/VM suspend-resume) within seconds, resets the connection, and tracks host suspends separately from connection stalls in `wa status`;
 * bounds `wa send` (~25s) and counts send timeouts as a health signal that triggers recovery;
 * exits non-zero if in-process recovery stays wedged so the watchdog can restart it.
 
 `wa status` distinguishes **UNRESPONSIVE** (process alive, socket timed out) from **NOT RUNNING**, and surfaces liveness fields.
 `scripts/ensure-daemon.sh` starts the watchdog if it is not running; call it from `~/.profile`/`~/.bashrc` or a cron/systemd unit.
 `wa daemon stop` stops both. Any command that needs the daemon will auto-start it.
+
+#### Host / VM suspend and real-time delivery
+
+If you run `wa daemon` inside a cloud sandbox, container, or laptop VM that **suspends or snapshots the guest while idle**, no process inside the guest can execute while suspended. During a host pause, WhatsApp events cannot be received or pushed to webhooks in real time — they queue on WhatsApp's servers until the host wakes.
+
+When the host resumes, `wa daemon` detects the wall-clock vs monotonic-clock jump (checked every ~5s), logs a `host suspend/resume detected` message, resets the stale WebSocket, and delivers any queued messages. `wa status` surfaces `host suspend: ...` and `up <mono> (wall <wall>)` separately from `last error` so host pauses are not mistaken for daemon stalls.
+
+Code inside a guest VM cannot prevent the hypervisor from suspending an idle VM. For uninterrupted 24/7 real-time webhook delivery, run `wa daemon` on an always-on host that does not suspend on idle.
 
 ## Integrating from another agent (e.g. a Grok Bot)
 
